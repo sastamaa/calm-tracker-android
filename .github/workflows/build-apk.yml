@@ -35,6 +35,67 @@ jobs:
       - name: Install dependencies
         run: flutter pub get
 
+      - name: Enable core library desugaring for Android
+        shell: bash
+        run: |
+          python3 - <<'EOF'
+          from pathlib import Path
+
+          for rel in ["android/app/build.gradle.kts", "android/app/build.gradle"]:
+              p = Path(rel)
+              if not p.exists():
+                  continue
+              text = p.read_text(encoding="utf-8")
+              orig = text
+
+              if p.name.endswith(".kts"):
+                  if "isCoreLibraryDesugaringEnabled" not in text:
+                      if "compileOptions {" in text:
+                          text = text.replace(
+                              "compileOptions {",
+                              "compileOptions {\n        isCoreLibraryDesugaringEnabled = true",
+                              1,
+                          )
+                      elif "android {" in text:
+                          text = text.replace(
+                              "android {",
+                              "android {\n    compileOptions {\n        isCoreLibraryDesugaringEnabled = true\n    }",
+                              1,
+                          )
+                  if 'coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:' not in text and "dependencies {" in text:
+                      text = text.replace(
+                          "dependencies {",
+                          'dependencies {\n    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")',
+                          1,
+                      )
+              else:
+                  if "coreLibraryDesugaringEnabled" not in text:
+                      if "compileOptions {" in text:
+                          text = text.replace(
+                              "compileOptions {",
+                              "compileOptions {\n        coreLibraryDesugaringEnabled true",
+                              1,
+                          )
+                      elif "android {" in text:
+                          text = text.replace(
+                              "android {",
+                              "android {\n    compileOptions {\n        coreLibraryDesugaringEnabled true\n    }",
+                              1,
+                          )
+                  if "coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:" not in text and "dependencies {" in text:
+                      text = text.replace(
+                          "dependencies {",
+                          "dependencies {\n    coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.4'",
+                          1,
+                      )
+
+              if text != orig:
+                  p.write_text(text, encoding="utf-8")
+                  print(f"Updated {rel}")
+              else:
+                  print(f"Checked {rel} (no changes needed)")
+          EOF
+
       - name: Build release APK
         run: flutter build apk --release
 
