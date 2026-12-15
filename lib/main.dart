@@ -175,6 +175,20 @@ class CustomCheckQuestion {
     this.lastAnsweredDate,
   });
 
+    class QuestionEditorResult {
+  final bool delete;
+  final String emoji;
+  final String question;
+  final List<String> options;
+
+  const QuestionEditorResult({
+    this.delete = false,
+    this.emoji = '💬',
+    this.question = '',
+    this.options = const [],
+  });
+}
+
   CustomCheckQuestion copyWith({
     String? id,
     String? emoji,
@@ -1035,14 +1049,14 @@ class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserv
   }
 
   // Створення або редагування запитання та варіантів відповідей на вкладці "Звички"
-  Future<void> _openQuestionEditorDialog({CustomCheckQuestion? existing}) async {
+ Future<void> _openQuestionEditorDialog({CustomCheckQuestion? existing}) async {
     final emojiCtrl = TextEditingController(text: existing?.emoji ?? '💬');
     final questionCtrl = TextEditingController(text: existing?.question ?? '');
     final optionsCtrl = TextEditingController(
       text: (existing?.options ?? ['Так, усе добре', 'Потрібна увага']).join(', '),
     );
 
-    final result = await showDialog>(
+    final result = await showDialog<QuestionEditorResult>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: Text(existing == null ? 'Нове запитання та відповіді' : 'Змінити запитання'),
@@ -1078,7 +1092,7 @@ class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserv
           if (existing != null)
             TextButton(
               style: TextButton.styleFrom(foregroundColor: const Color(0xFFB91C1C)),
-              onPressed: () => Navigator.pop(ctx, {'delete': true}),
+              onPressed: () => Navigator.pop(ctx, const QuestionEditorResult(delete: true)),
               child: const Text('Видалити'),
             ),
           TextButton(
@@ -1094,12 +1108,15 @@ class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserv
                   .map((s) => s.trim())
                   .where((s) => s.isNotEmpty)
                   .toList();
-              Navigator.pop(ctx, {
-                'delete': false,
-                'emoji': emojiCtrl.text.trim().isEmpty ? '💬' : emojiCtrl.text.trim(),
-                'question': qText,
-                'options': parsedOpts.isEmpty ? ['Так, усе добре'] : parsedOpts,
-              });
+              Navigator.pop(
+                ctx,
+                QuestionEditorResult(
+                  delete: false,
+                  emoji: emojiCtrl.text.trim().isEmpty ? '💬' : emojiCtrl.text.trim(),
+                  question: qText,
+                  options: parsedOpts.isEmpty ? ['Так, усе добре'] : parsedOpts,
+                ),
+              );
             },
             child: const Text('Зберегти'),
           ),
@@ -1109,7 +1126,7 @@ class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserv
 
     if (result == null) return;
 
-    if (result['delete'] == true && existing != null) {
+    if (result.delete && existing != null) {
       setState(() {
         _questions = _questions.where((q) => q.id != existing.id).toList();
       });
@@ -1118,25 +1135,25 @@ class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserv
       return;
     }
 
-    final emoji = result['emoji'].toString();
-    final question = result['question'].toString();
-    final options = List<String>.from(result['options'] as List);
-
     setState(() {
       if (existing == null) {
         _questions = [
           ..._questions,
           CustomCheckQuestion(
             id: 'q_${DateTime.now().millisecondsSinceEpoch}',
-            emoji: emoji,
-            question: question,
-            options: options,
+            emoji: result.emoji,
+            question: result.question,
+            options: result.options,
           ),
         ];
       } else {
         _questions = _questions
             .map((q) => q.id == existing.id
-                ? q.copyWith(emoji: emoji, question: question, options: options)
+                ? q.copyWith(
+                    emoji: result.emoji,
+                    question: result.question,
+                    options: result.options,
+                  )
                 : q)
             .toList();
       }
