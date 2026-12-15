@@ -1,5 +1,5 @@
 name: calm_tracker_android
-description: Calm Tracker Android app with full-screen SOS alert.
+description: Calm Tracker Android app with light UI, 4 tabs, SOS screen, and 6-digit invite code.
 publish_to: "none"
 version: 1.0.0+1
 
@@ -10,6 +10,7 @@ dependencies:
   flutter:
     sdk: flutter
   http: ^1.2.2
+  shared_preferences: ^2.3.3
 
 dev_dependencies:
   flutter_test:
