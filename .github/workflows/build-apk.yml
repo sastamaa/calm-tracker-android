@@ -24,6 +24,14 @@ jobs:
         with:
           channel: "stable"
 
+      - name: Scaffold Android v2 project files
+        run: |
+          mkdir -p /tmp/custom_android
+          cp -r android/app/src/main/AndroidManifest.xml /tmp/custom_android/AndroidManifest.xml
+          rm -rf android
+          flutter create . --platforms=android --org com.sashastamarga.calmtracker --project-name calm_tracker_android
+          cp /tmp/custom_android/AndroidManifest.xml android/app/src/main/AndroidManifest.xml
+
       - name: Install dependencies
         run: flutter pub get
 
