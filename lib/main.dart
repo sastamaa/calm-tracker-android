@@ -81,6 +81,36 @@ class TrustedContact {
       );
 }
 
+class InboxEventItem {
+  final String id;
+  final String type;
+  final bool isAlert;
+  final String senderName;
+  final String title;
+  final String message;
+  final int createdAt;
+
+  const InboxEventItem({
+    required this.id,
+    required this.type,
+    required this.isAlert,
+    required this.senderName,
+    required this.title,
+    required this.message,
+    required this.createdAt,
+  });
+
+  factory InboxEventItem.fromJson(Map<String, dynamic> json) => InboxEventItem(
+        id: (json['id'] ?? '').toString(),
+        type: (json['type'] ?? 'status').toString(),
+        isAlert: json['isAlert'] == true || json['type'] == 'silent_sos',
+        senderName: (json['senderName'] ?? 'Близька людина').toString(),
+        title: (json['title'] ?? 'Подія').toString(),
+        message: (json['message'] ?? '').toString(),
+        createdAt: (json['createdAt'] as num?)?.toInt() ?? 0,
+      );
+}
+
 class CalmHomeShell extends StatefulWidget {
   const CalmHomeShell({super.key});
 
@@ -88,20 +118,23 @@ class CalmHomeShell extends StatefulWidget {
   State<CalmHomeShell> createState() => _CalmHomeShellState();
 }
 
-class _CalmHomeShellState extends State<CalmHomeShell> {
+class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserver {
   int _tabIndex = 0;
 
   // Профіль користувача
   String _deviceId = '';
   String _userName = 'Я';
 
-  // Вкладка 1: Статуси
+  // Вкладка 1: Статуси та вхідні
   List<StatusItem> _statuses = const [
     StatusItem(emoji: '🏡', title: 'Я вдома', message: 'Я вже вдома, все добре'),
     StatusItem(emoji: '🌿', title: 'Добрався/лася', message: 'Добрався/лася на місце, усе спокійно'),
     StatusItem(emoji: '🚶‍♀️', title: 'У дорозі', message: 'Вийшов/вийшла, тримаю зв’язок'),
     StatusItem(emoji: '☕️', title: 'Все спокійно', message: 'На зв’язку, усе гаразд'),
   ];
+  List<InboxEventItem> _inboxEvents = [];
+  String _lastSeenEventId = '';
+  bool _sosDialogOpen = false;
   bool _sending = false;
   String _lastBanner = 'Готовий до відправки відміток';
 
@@ -112,10 +145,10 @@ class _CalmHomeShellState extends State<CalmHomeShell> {
   bool _timerRunning = false;
   bool _timerExpiredCheck = false;
   Timer? _ticker;
+  Timer? _inboxPoller;
 
   // Вкладка 3: Близькі та 6-значний код
   String? _generatedCode;
-  DateTime? _codeExpiresAt;
   final TextEditingController _joinCodeController = TextEditingController();
   final TextEditingController _nameController = TextEditingController();
   List<TrustedContact> _contacts = [];
@@ -129,16 +162,31 @@ class _CalmHomeShellState extends State<CalmHomeShell> {
   @override
   void initState() {
     super.initState();
-    _loadState();
+    WidgetsBinding.instance.addObserver(this);
+    _loadState().then((_) {
+      _pollInbox();
+      _syncServerContacts();
+    });
     _ticker = Timer.periodic(const Duration(seconds: 1), (_) => _onTick());
+    _inboxPoller = Timer.periodic(const Duration(seconds: 6), (_) => _pollInbox());
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _ticker?.cancel();
+    _inboxPoller?.cancel();
     _joinCodeController.dispose();
     _nameController.dispose();
     super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _pollInbox();
+      _syncServerContacts();
+    }
   }
 
   String _todayKey() {
@@ -161,6 +209,7 @@ class _CalmHomeShellState extends State<CalmHomeShell> {
     final rawContacts = prefs.getString('calm_contacts');
     final reminderMode = prefs.getString('calm_reminder_mode') ?? 'Раз на день (ввечері)';
     final lastDate = prefs.getString('calm_last_check_date') ?? '';
+    final lastSeenId = prefs.getString('calm_last_seen_event_id') ?? '';
 
     List<StatusItem> loadedStatuses = _statuses;
     if (rawStatuses != null && rawStatuses.isNotEmpty) {
@@ -194,6 +243,123 @@ class _CalmHomeShellState extends State<CalmHomeShell> {
       _dailyReminderMode = reminderMode;
       _lastCheckDate = lastDate;
       _checkedToday = lastDate == _todayKey();
+      _lastSeenEventId = lastSeenId;
+    });
+  }
+
+  Future<void> _syncServerContacts() async {
+    if (_deviceId.isEmpty) return;
+    try {
+      final res = await http.get(Uri.parse('$kWorkerUrl/contacts?userId=$_deviceId'));
+      if (res.statusCode >= 200 && res.statusCode < 300) {
+        final decoded = jsonDecode(res.body);
+        if (decoded is Map && decoded['contacts'] is List) {
+          final serverList = (decoded['contacts'] as List)
+              .map((item) => TrustedContact(
+                    id: (item['chatId'] ?? '').toString(),
+                    name: (item['name'] ?? 'Близька людина').toString(),
+                  ))
+              .where((c) => c.id.isNotEmpty)
+              .toList();
+
+          if (serverList.isNotEmpty && mounted) {
+            // Зберігаємо локальні перейменування, якщо вони вже задані
+            final localMap = {for (final c in _contacts) c.id: c.name};
+            final merged = serverList.map((c) {
+              final localName = localMap[c.id];
+              if (localName != null && localName.isNotEmpty && !localName.startsWith('ID ')) {
+                return c.copyWith(name: localName);
+              }
+              return c;
+            }).toList();
+
+            setState(() => _contacts = merged);
+            await _saveContacts();
+          }
+        }
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _pollInbox() async {
+    if (_deviceId.isEmpty) return;
+    try {
+      final res = await http.get(Uri.parse('$kWorkerUrl/inbox?userId=$_deviceId'));
+      if (res.statusCode < 200 || res.statusCode >= 300) return;
+
+      final decoded = jsonDecode(res.body);
+      if (decoded is! Map || decoded['events'] is! List) return;
+
+      final events = (decoded['events'] as List)
+          .map((e) => InboxEventItem.fromJson(Map<String, dynamic>.from(e as Map)))
+          .toList();
+
+      if (!mounted) return;
+      setState(() => _inboxEvents = events);
+
+      if (events.isEmpty) return;
+
+      final newest = events.first;
+      if (_lastSeenEventId.isEmpty) {
+        _lastSeenEventId = newest.id;
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.setString('calm_last_seen_event_id', _lastSeenEventId);
+        return;
+      }
+
+      if (newest.id != _lastSeenEventId) {
+        // Знаходимо нові події від найновішої до останньої обробленої
+        final newOnes = <InboxEventItem>[];
+        for (final ev in events) {
+          if (ev.id == _lastSeenEventId) break;
+          newOnes.add(ev);
+        }
+
+        _lastSeenEventId = newest.id;
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.setString('calm_last_seen_event_id', _lastSeenEventId);
+
+        final alertEvent = newOnes.firstWhere(
+          (e) => e.isAlert || e.type == 'silent_sos',
+          orElse: () => newOnes.first,
+        );
+
+        if (alertEvent.isAlert || alertEvent.type == 'silent_sos') {
+          _openIncomingSosAlert(
+            senderName: alertEvent.senderName,
+            detailMessage: '${alertEvent.title}: ${alertEvent.message}',
+          );
+        } else {
+          setState(() {
+            _lastBanner = 'Від ${alertEvent.senderName}: ${alertEvent.title}';
+          });
+        }
+      }
+    } catch (_) {}
+  }
+
+  void _openIncomingSosAlert({
+    required String senderName,
+    required String detailMessage,
+  }) {
+    if (_sosDialogOpen || !mounted) return;
+    _sosDialogOpen = true;
+    HapticFeedback.vibrate();
+
+    Navigator.of(context)
+        .push(
+          MaterialPageRoute(
+            fullscreenDialog: true,
+            builder: (_) => FullScreenSosPage(
+              senderName: senderName,
+              subtitle: detailMessage,
+              isIncomingAlert: true,
+              onSendSos: () async {},
+            ),
+          ),
+        )
+        .then((_) {
+      _sosDialogOpen = false;
     });
   }
 
@@ -345,7 +511,6 @@ class _CalmHomeShellState extends State<CalmHomeShell> {
 
     setState(() {
       _generatedCode = code;
-      _codeExpiresAt = expires;
       _linkStatus = 'Створюємо код запрошення...';
     });
 
@@ -404,7 +569,6 @@ class _CalmHomeShellState extends State<CalmHomeShell> {
       }
     } catch (_) {}
 
-    // Запасний локальний запис, якщо код ще не оброблено на сервері
     final fallbackId = 'code_$code';
     if (!_contacts.any((c) => c.id == fallbackId)) {
       setState(() {
@@ -518,6 +682,8 @@ class _CalmHomeShellState extends State<CalmHomeShell> {
         fullscreenDialog: true,
         builder: (_) => FullScreenSosPage(
           senderName: _userName,
+          subtitle: 'Потрібна термінова увага або зв’язок!',
+          isIncomingAlert: false,
           onSendSos: () => _dispatchEvent(
             {'type': 'silent_sos'},
             '🚨 СИГНАЛ SOS НАДІСЛАНО',
@@ -705,6 +871,83 @@ class _CalmHomeShellState extends State<CalmHomeShell> {
             );
           },
         ),
+        const SizedBox(height: 18),
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            const Text(
+              'Останні сигнали від близьких',
+              style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800),
+            ),
+            IconButton(
+              tooltip: 'Оновити зараз',
+              onPressed: _pollInbox,
+              icon: const Icon(Icons.refresh_rounded),
+            ),
+          ],
+        ),
+        const SizedBox(height: 6),
+        if (_inboxEvents.isEmpty)
+          Container(
+            padding: const EdgeInsets.all(16),
+            decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(18)),
+            child: const Text(
+              'Поки немає вхідних відміток. Коли близькі надішлють статус або SOS, вони з’являться тут.',
+              style: TextStyle(color: Color(0xFF6B7280)),
+            ),
+          )
+        else
+          ..._inboxEvents.take(6).map((ev) {
+            return Container(
+              margin: const EdgeInsets.only(bottom: 10),
+              padding: const EdgeInsets.all(14),
+              decoration: BoxDecoration(
+                color: ev.isAlert ? const Color(0xFFFEF2F2) : Colors.white,
+                borderRadius: BorderRadius.circular(18),
+                border: ev.isAlert ? Border.all(color: const Color(0xFFEF4444)) : null,
+              ),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Icon(
+                    ev.isAlert ? Icons.warning_amber_rounded : Icons.notifications_none_rounded,
+                    color: ev.isAlert ? const Color(0xFFB91C1C) : const Color(0xFF2F6F65),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'Від: ${ev.senderName}',
+                          style: const TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w700,
+                            color: Color(0xFF4B5563),
+                          ),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          ev.title,
+                          style: TextStyle(
+                            fontWeight: FontWeight.w800,
+                            color: ev.isAlert ? const Color(0xFF991B1B) : const Color(0xFF111827),
+                          ),
+                        ),
+                        if (ev.message.isNotEmpty) ...[
+                          const SizedBox(height: 2),
+                          Text(
+                            ev.message,
+                            style: const TextStyle(fontSize: 13, color: Color(0xFF374151)),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            );
+          }),
       ],
     );
   }
@@ -965,9 +1208,19 @@ class _CalmHomeShellState extends State<CalmHomeShell> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              const Text(
-                'Підключені близькі',
-                style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  const Text(
+                    'Підключені близькі',
+                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800),
+                  ),
+                  IconButton(
+                    tooltip: 'Оновити список',
+                    onPressed: _syncServerContacts,
+                    icon: const Icon(Icons.sync_rounded),
+                  ),
+                ],
               ),
               const SizedBox(height: 8),
               if (_contacts.isEmpty)
@@ -1091,11 +1344,15 @@ class _CalmHomeShellState extends State<CalmHomeShell> {
 
 class FullScreenSosPage extends StatelessWidget {
   final String senderName;
+  final String subtitle;
+  final bool isIncomingAlert;
   final Future<void> Function() onSendSos;
 
   const FullScreenSosPage({
     super.key,
     required this.senderName,
+    required this.subtitle,
+    required this.isIncomingAlert,
     required this.onSendSos,
   });
 
@@ -1109,14 +1366,14 @@ class FullScreenSosPage extends StatelessWidget {
           child: Column(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              const Row(
+              Row(
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: [
-                  Icon(Icons.sos_rounded, color: Colors.white, size: 42),
-                  SizedBox(width: 8),
+                  const Icon(Icons.sos_rounded, color: Colors.white, size: 42),
+                  const SizedBox(width: 8),
                   Text(
-                    'ТРИВОГА SOS',
-                    style: TextStyle(
+                    isIncomingAlert ? 'ВХІДНИЙ SOS' : 'ТРИВОГА SOS',
+                    style: const TextStyle(
                       color: Colors.white,
                       fontSize: 28,
                       fontWeight: FontWeight.w900,
@@ -1143,30 +1400,32 @@ class FullScreenSosPage extends StatelessWidget {
                     ),
                   ),
                   const SizedBox(height: 10),
-                  const Text(
-                    'Потрібна термінова увага або зв’язок!',
+                  Text(
+                    subtitle,
                     textAlign: TextAlign.center,
-                    style: TextStyle(color: Color(0xFFFEE2E2), fontSize: 17),
+                    style: const TextStyle(color: Color(0xFFFEE2E2), fontSize: 17),
                   ),
-                  const SizedBox(height: 28),
-                  SizedBox(
-                    width: double.infinity,
-                    child: FilledButton(
-                      style: FilledButton.styleFrom(
-                        backgroundColor: Colors.white,
-                        foregroundColor: const Color(0xFF991B1B),
-                        padding: const EdgeInsets.symmetric(vertical: 18),
-                      ),
-                      onPressed: () async {
-                        HapticFeedback.vibrate();
-                        await onSendSos();
-                      },
-                      child: const Text(
-                        'НАДІСЛАТИ СИГНАЛ SOS',
-                        style: TextStyle(fontWeight: FontWeight.w900, fontSize: 15),
+                  if (!isIncomingAlert) ...[
+                    const SizedBox(height: 28),
+                    SizedBox(
+                      width: double.infinity,
+                      child: FilledButton(
+                        style: FilledButton.styleFrom(
+                          backgroundColor: Colors.white,
+                          foregroundColor: const Color(0xFF991B1B),
+                          padding: const EdgeInsets.symmetric(vertical: 18),
+                        ),
+                        onPressed: () async {
+                          HapticFeedback.vibrate();
+                          await onSendSos();
+                        },
+                        child: const Text(
+                          'НАДІСЛАТИ СИГНАЛ SOS',
+                          style: TextStyle(fontWeight: FontWeight.w900, fontSize: 15),
+                        ),
                       ),
                     ),
-                  ),
+                  ],
                 ],
               ),
               SizedBox(
@@ -1178,7 +1437,7 @@ class FullScreenSosPage extends StatelessWidget {
                     padding: const EdgeInsets.symmetric(vertical: 14),
                   ),
                   onPressed: () => Navigator.of(context).pop(),
-                  child: const Text('Закрити екран'),
+                  child: Text(isIncomingAlert ? 'Підтвердити та закрити' : 'Закрити екран'),
                 ),
               ),
             ],
