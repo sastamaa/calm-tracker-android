@@ -175,20 +175,6 @@ class CustomCheckQuestion {
     this.lastAnsweredDate,
   });
 
-    class QuestionEditorResult {
-  final bool delete;
-  final String emoji;
-  final String question;
-  final List<String> options;
-
-  const QuestionEditorResult({
-    this.delete = false,
-    this.emoji = '💬',
-    this.question = '',
-    this.options = const [],
-  });
-}
-
   CustomCheckQuestion copyWith({
     String? id,
     String? emoji,
@@ -231,6 +217,20 @@ class CustomCheckQuestion {
   }
 }
 
+class QuestionEditorResult {
+  final bool delete;
+  final String emoji;
+  final String question;
+  final List<String> options;
+
+  QuestionEditorResult({
+    this.delete = false,
+    this.emoji = '💬',
+    this.question = '',
+    this.options = const [],
+  });
+}
+
 class CalmHomeShell extends StatefulWidget {
   const CalmHomeShell({super.key});
 
@@ -266,7 +266,7 @@ class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserv
   int _remainingSeconds = 15 * 60;
   bool _timerRunning = false;
   bool _timerExpiredCheck = false;
-  bool _awaitingReturnConfirm = false; // Видимий стан: «ще не вдома», чекаємо підтвердження
+  bool _awaitingReturnConfirm = false;
   Timer? _ticker;
   Timer? _inboxPoller;
 
@@ -278,8 +278,8 @@ class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserv
   String _linkStatus = '';
 
   // Вкладка 4: Запитання, відповіді та розклад нагадувань
-  int _remindersPerDay = 2; // 1, 2 або 3 рази на день
-  List<String> _reminderTimes = ['11:00', '20:00', '22:00']; // HH:mm
+  int _remindersPerDay = 2;
+  List<String> _reminderTimes = ['11:00', '20:00', '22:00'];
   String _lastTriggeredSlotKey = '';
   List<CustomCheckQuestion> _questions = const [
     CustomCheckQuestion(
@@ -784,7 +784,6 @@ class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserv
     );
   }
 
-  // Натиснули "Ні — ще не вдома": надсилаємо одне чітке сповіщення і тримаємо відкритим стан очікування підтвердження
   Future<void> _markNotHomeYet() async {
     setState(() {
       _timerExpiredCheck = false;
@@ -1048,8 +1047,7 @@ class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserv
     }
   }
 
-  // Створення або редагування запитання та варіантів відповідей на вкладці "Звички"
- Future<void> _openQuestionEditorDialog({CustomCheckQuestion? existing}) async {
+  Future<void> _openQuestionEditorDialog({CustomCheckQuestion? existing}) async {
     final emojiCtrl = TextEditingController(text: existing?.emoji ?? '💬');
     final questionCtrl = TextEditingController(text: existing?.question ?? '');
     final optionsCtrl = TextEditingController(
@@ -1092,7 +1090,7 @@ class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserv
           if (existing != null)
             TextButton(
               style: TextButton.styleFrom(foregroundColor: const Color(0xFFB91C1C)),
-              onPressed: () => Navigator.pop(ctx, const QuestionEditorResult(delete: true)),
+              onPressed: () => Navigator.pop(ctx, QuestionEditorResult(delete: true)),
               child: const Text('Видалити'),
             ),
           TextButton(
@@ -1882,7 +1880,6 @@ class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserv
     return ListView(
       padding: const EdgeInsets.all(16),
       children: [
-        // 1. Кількість разів на день і точний час нагадувань
         Container(
           padding: const EdgeInsets.all(18),
           decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(20)),
@@ -1946,8 +1943,6 @@ class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserv
           ),
         ),
         const SizedBox(height: 14),
-
-        // 2. Свої запитання, смайлики та варіанти відповідей
         Row(
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
