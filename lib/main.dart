@@ -32,10 +32,10 @@ Future<void> showSystemNotification({
 }) async {
   final androidDetails = AndroidNotificationDetails(
     isSos ? 'calm_sos_channel' : 'calm_status_channel',
-    isSos ? 'Тривожні сигнали SOS' : 'Статуси близьких',
+    isSos ? 'Тривожні сигнали SOS' : 'Статуси та нагадування близьких',
     channelDescription: isSos
         ? 'Термінові повноекранні сповіщення SOS'
-        : 'Повідомлення та відмітки від близьких',
+        : 'Повідомлення, прогулянки та щоденні перевірки',
     importance: Importance.max,
     priority: isSos ? Priority.max : Priority.high,
     playSound: true,
@@ -158,6 +158,65 @@ class InboxEventItem {
       );
 }
 
+class CustomCheckQuestion {
+  final String id;
+  final String emoji;
+  final String question;
+  final List<String> options;
+  final String? lastAnswer;
+  final String? lastAnsweredDate;
+
+  const CustomCheckQuestion({
+    required this.id,
+    required this.emoji,
+    required this.question,
+    required this.options,
+    this.lastAnswer,
+    this.lastAnsweredDate,
+  });
+
+  CustomCheckQuestion copyWith({
+    String? id,
+    String? emoji,
+    String? question,
+    List<String>? options,
+    String? lastAnswer,
+    String? lastAnsweredDate,
+  }) =>
+      CustomCheckQuestion(
+        id: id ?? this.id,
+        emoji: emoji ?? this.emoji,
+        question: question ?? this.question,
+        options: options ?? this.options,
+        lastAnswer: lastAnswer ?? this.lastAnswer,
+        lastAnsweredDate: lastAnsweredDate ?? this.lastAnsweredDate,
+      );
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'emoji': emoji,
+        'question': question,
+        'options': options,
+        'lastAnswer': lastAnswer,
+        'lastAnsweredDate': lastAnsweredDate,
+      };
+
+  factory CustomCheckQuestion.fromJson(Map<String, dynamic> json) {
+    final rawOpts = json['options'];
+    final opts = rawOpts is List
+        ? rawOpts.map((e) => e.toString().trim()).where((e) => e.isNotEmpty).toList()
+        : <String>[];
+    return CustomCheckQuestion(
+      id: (json['id'] ?? '').toString(),
+      emoji: (json['emoji'] ?? '🌿').toString(),
+      question: (json['question'] ?? 'Як справи сьогодні?').toString(),
+      options: opts.isEmpty ? ['Так, усе добре', 'Потрібна увага'] : opts,
+      lastAnswer: json['lastAnswer']?.toString(),
+      lastAnsweredDate: json['lastAnsweredDate']?.toString(),
+    );
+  }
+}
+
 class CalmHomeShell extends StatefulWidget {
   const CalmHomeShell({super.key});
 
@@ -186,12 +245,14 @@ class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserv
   String _lastBanner = 'Натисніть статус, щоб надіслати близьким';
   bool _bannerIsSuccess = false;
 
-  // Вкладка 2: Таймер прогулянки
+  // Вкладка 2: Таймер прогулянки (15 хв, 30 хв, 1 год = 60 хв, 2 год = 120 хв)
+  static const List<int> _walkPresetMinutes = [15, 30, 60, 120];
   int _selectedMins = 15;
   int _totalSeconds = 15 * 60;
   int _remainingSeconds = 15 * 60;
   bool _timerRunning = false;
   bool _timerExpiredCheck = false;
+  bool _awaitingReturnConfirm = false; // Видимий стан: «ще не вдома», чекаємо підтвердження
   Timer? _ticker;
   Timer? _inboxPoller;
 
@@ -202,10 +263,24 @@ class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserv
   List<TrustedContact> _contacts = [];
   String _linkStatus = '';
 
-  // Вкладка 4: Щоденна звичка
-  bool _checkedToday = false;
-  String _lastCheckDate = '';
-  String _dailyReminderMode = 'Раз на день (ввечері)';
+  // Вкладка 4: Запитання, відповіді та розклад нагадувань
+  int _remindersPerDay = 2; // 1, 2 або 3 рази на день
+  List<String> _reminderTimes = ['11:00', '20:00', '22:00']; // HH:mm
+  String _lastTriggeredSlotKey = '';
+  List<CustomCheckQuestion> _questions = const [
+    CustomCheckQuestion(
+      id: 'q_default_1',
+      emoji: '🌿',
+      question: 'Як ви почуваєтесь та чи все спокійно?',
+      options: ['Так, усе добре', 'Втомлена, відпочиваю', 'Потрібен зв’язок'],
+    ),
+    CustomCheckQuestion(
+      id: 'q_default_2',
+      emoji: '🏡',
+      question: 'Чи встигли пообідати / відпочити?',
+      options: ['Так, усе в нормі', 'Ще ні, скоро буду'],
+    ),
+  ];
 
   @override
   void initState() {
@@ -242,13 +317,18 @@ class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserv
     return '${now.year}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')}';
   }
 
+  String _formatMinutesLabel(int mins) {
+    if (mins == 60) return '1 година';
+    if (mins == 120) return '2 години';
+    return '$mins хв';
+  }
+
   String _effectiveSenderName() {
     final trimmed = _userName.trim();
     if (trimmed.isNotEmpty && trimmed != 'Я') return trimmed;
     return _deviceId.isNotEmpty ? 'Користувач $_deviceId' : 'Близька людина';
   }
 
-  // Визначаємо ім'я відправника: пріоритет у перейменованого контакту з вкладки "Близькі"
   String _resolveContactDisplayName(String senderId, String rawSenderName) {
     if (senderId.isNotEmpty) {
       for (final c in _contacts) {
@@ -292,9 +372,11 @@ class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserv
     final savedName = prefs.getString('calm_user_name') ?? '';
     final rawStatuses = prefs.getString('calm_statuses');
     final rawContacts = prefs.getString('calm_contacts');
-    final reminderMode = prefs.getString('calm_reminder_mode') ?? 'Раз на день (ввечері)';
-    final lastDate = prefs.getString('calm_last_check_date') ?? '';
+    final rawQuestions = prefs.getString('calm_custom_questions');
+    final perDay = prefs.getInt('calm_reminders_per_day') ?? 2;
+    final rawTimes = prefs.getString('calm_reminder_times');
     final lastSeenId = prefs.getString('calm_last_seen_event_id') ?? '';
+    final lastSlot = prefs.getString('calm_last_triggered_slot') ?? '';
 
     List<StatusItem> loadedStatuses = _statuses;
     if (rawStatuses != null && rawStatuses.isNotEmpty) {
@@ -318,6 +400,28 @@ class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserv
       } catch (_) {}
     }
 
+    List<CustomCheckQuestion> loadedQuestions = _questions;
+    if (rawQuestions != null && rawQuestions.isNotEmpty) {
+      try {
+        final decoded = jsonDecode(rawQuestions) as List<dynamic>;
+        if (decoded.isNotEmpty) {
+          loadedQuestions = decoded
+              .map((e) => CustomCheckQuestion.fromJson(Map<String, dynamic>.from(e as Map)))
+              .toList();
+        }
+      } catch (_) {}
+    }
+
+    List<String> loadedTimes = List<String>.from(_reminderTimes);
+    if (rawTimes != null && rawTimes.isNotEmpty) {
+      try {
+        final decoded = jsonDecode(rawTimes) as List<dynamic>;
+        if (decoded.length >= 3) {
+          loadedTimes = decoded.take(3).map((e) => e.toString()).toList();
+        }
+      } catch (_) {}
+    }
+
     if (!mounted) return;
     setState(() {
       _deviceId = devId;
@@ -325,11 +429,26 @@ class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserv
       _nameController.text = savedName;
       _statuses = loadedStatuses;
       _contacts = loadedContacts;
-      _dailyReminderMode = reminderMode;
-      _lastCheckDate = lastDate;
-      _checkedToday = lastDate == _todayKey();
+      _questions = loadedQuestions;
+      _remindersPerDay = perDay.clamp(1, 3);
+      _reminderTimes = loadedTimes;
       _lastSeenEventId = lastSeenId;
+      _lastTriggeredSlotKey = lastSlot;
     });
+  }
+
+  Future<void> _saveQuestions() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(
+      'calm_custom_questions',
+      jsonEncode(_questions.map((q) => q.toJson()).toList()),
+    );
+  }
+
+  Future<void> _saveScheduleSettings() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setInt('calm_reminders_per_day', _remindersPerDay);
+    await prefs.setString('calm_reminder_times', jsonEncode(_reminderTimes));
   }
 
   Future<void> _syncServerContacts() async {
@@ -472,9 +591,7 @@ class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserv
     if (!mounted) return;
     setState(() {
       _userName = clean;
-      _linkStatus = clean.isEmpty
-          ? 'Ім’я очищено'
-          : 'Ім’я «$clean» збережено';
+      _linkStatus = clean.isEmpty ? 'Ім’я очищено' : 'Ім’я «$clean» збережено';
     });
     _showSnack('Ім’я профілю збережено');
   }
@@ -546,6 +663,8 @@ class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserv
   }
 
   void _onTick() {
+    _checkScheduledReminders();
+
     if (!_timerRunning) return;
     if (_remainingSeconds > 1) {
       setState(() => _remainingSeconds--);
@@ -556,7 +675,40 @@ class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserv
         _timerRunning = false;
         _timerExpiredCheck = true;
       });
+      showSystemNotification(
+        id: 9001,
+        title: '⏱ Час прогулянки вийшов',
+        body: 'Відкрийте Calm Tracker, щоб підтвердити повернення додому.',
+        isSos: false,
+      );
     }
+  }
+
+  Future<void> _checkScheduledReminders() async {
+    if (_questions.isEmpty || _remindersPerDay <= 0) return;
+    final now = DateTime.now();
+    final hh = now.hour.toString().padLeft(2, '0');
+    final mm = now.minute.toString().padLeft(2, '0');
+    final currentHm = '$hh:$mm';
+
+    final activeSlots = _reminderTimes.take(_remindersPerDay).toList();
+    final slotIndex = activeSlots.indexOf(currentHm);
+    if (slotIndex == -1) return;
+
+    final slotKey = '${_todayKey()}_$currentHm';
+    if (slotKey == _lastTriggeredSlotKey) return;
+
+    _lastTriggeredSlotKey = slotKey;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString('calm_last_triggered_slot', slotKey);
+
+    final firstQ = _questions.first;
+    await showSystemNotification(
+      id: 9100 + slotIndex,
+      title: '${firstQ.emoji} Нагадування ($currentHm)',
+      body: firstQ.question,
+      isSos: false,
+    );
   }
 
   void _selectWalkMins(int mins) {
@@ -566,6 +718,7 @@ class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserv
       _remainingSeconds = mins * 60;
       _timerRunning = false;
       _timerExpiredCheck = false;
+      _awaitingReturnConfirm = false;
     });
   }
 
@@ -574,6 +727,7 @@ class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserv
       setState(() {
         _timerRunning = false;
         _timerExpiredCheck = false;
+        _awaitingReturnConfirm = false;
         _remainingSeconds = _totalSeconds;
       });
       await _dispatchEvent(
@@ -588,6 +742,7 @@ class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserv
         _remainingSeconds = total;
         _timerRunning = true;
         _timerExpiredCheck = false;
+        _awaitingReturnConfirm = false;
       });
       await _dispatchEvent(
         {
@@ -595,33 +750,40 @@ class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserv
           'durationMinutes': _selectedMins,
           'endAt': endAt,
         },
-        '✓ Повідомлення відправлено: прогулянка на $_selectedMins хв',
+        '✓ Повідомлення відправлено: прогулянка на ${_formatMinutesLabel(_selectedMins)}',
       );
     }
   }
 
-  Future<void> _confirmSafeAfterTimer() async {
+  Future<void> _confirmReturnedHome() async {
     setState(() {
       _timerExpiredCheck = false;
+      _awaitingReturnConfirm = false;
       _remainingSeconds = _totalSeconds;
     });
     await _dispatchEvent(
-      {'type': 'walk_timer_stop'},
-      '✓ Повідомлення відправлено: я в безпеці',
+      {
+        'type': 'walk_timer_stop',
+        'message': 'Добрався/лася додому, усе спокійно',
+      },
+      '✓ Повідомлення відправлено: я вдома, усе добре',
     );
   }
 
-  Future<void> _sendOverdueAlert() async {
+  // Натиснули "Ні — ще не вдома": надсилаємо одне чітке сповіщення і тримаємо відкритим стан очікування підтвердження
+  Future<void> _markNotHomeYet() async {
     setState(() {
       _timerExpiredCheck = false;
+      _awaitingReturnConfirm = true;
       _remainingSeconds = _totalSeconds;
     });
     await _dispatchEvent(
       {
         'type': 'walk_timer_overdue',
         'durationMinutes': _selectedMins,
+        'message': 'Час прогулянки вийшов — людина ще не підтвердила повернення додому',
       },
-      '✓ Тривожне сповіщення відправлено близьким',
+      '✓ Відправлено сповіщення близьким: ще не вдома',
     );
   }
 
@@ -726,7 +888,6 @@ class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserv
       });
       await _saveContacts();
 
-      // Синхронізуємо нове ім'я контакту також на сервері
       try {
         await http.post(
           Uri.parse('$kWorkerUrl/contacts/rename'),
@@ -757,7 +918,7 @@ class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserv
           children: [
             TextField(
               controller: emojiCtrl,
-              decoration: const InputDecoration(labelText: 'Емодзі'),
+              decoration: const InputDecoration(labelText: 'Будь-який смайлик / емодзі'),
             ),
             const SizedBox(height: 8),
             TextField(
@@ -818,7 +979,7 @@ class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserv
           children: [
             TextField(
               controller: emojiCtrl,
-              decoration: const InputDecoration(labelText: 'Емодзі'),
+              decoration: const InputDecoration(labelText: 'Будь-який смайлик / емодзі'),
             ),
             const SizedBox(height: 8),
             TextField(
@@ -871,6 +1032,162 @@ class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserv
       await _saveStatuses();
       _showSnack('Зміни збережено');
     }
+  }
+
+  // Створення або редагування запитання та варіантів відповідей на вкладці "Звички"
+  Future<void> _openQuestionEditorDialog({CustomCheckQuestion? existing}) async {
+    final emojiCtrl = TextEditingController(text: existing?.emoji ?? '💬');
+    final questionCtrl = TextEditingController(text: existing?.question ?? '');
+    final optionsCtrl = TextEditingController(
+      text: (existing?.options ?? ['Так, усе добре', 'Потрібна увага']).join(', '),
+    );
+
+    final result = await showDialog>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(existing == null ? 'Нове запитання та відповіді' : 'Змінити запитання'),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(
+                controller: emojiCtrl,
+                decoration: const InputDecoration(labelText: 'Будь-який смайлик (напр. 🌸 або 🩺)'),
+              ),
+              const SizedBox(height: 10),
+              TextField(
+                controller: questionCtrl,
+                decoration: const InputDecoration(
+                  labelText: 'Запитання',
+                  hintText: 'Наприклад: Як ти почуваєшся сьогодні?',
+                ),
+              ),
+              const SizedBox(height: 10),
+              TextField(
+                controller: optionsCtrl,
+                maxLines: 3,
+                decoration: const InputDecoration(
+                  labelText: 'Варіанти відповідей (через кому)',
+                  hintText: 'Так, усе добре, Втомився/лася, Потрібна допомога',
+                ),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          if (existing != null)
+            TextButton(
+              style: TextButton.styleFrom(foregroundColor: const Color(0xFFB91C1C)),
+              onPressed: () => Navigator.pop(ctx, {'delete': true}),
+              child: const Text('Видалити'),
+            ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Скасувати'),
+          ),
+          FilledButton(
+            onPressed: () {
+              final qText = questionCtrl.text.trim();
+              if (qText.isEmpty) return;
+              final parsedOpts = optionsCtrl.text
+                  .split(',')
+                  .map((s) => s.trim())
+                  .where((s) => s.isNotEmpty)
+                  .toList();
+              Navigator.pop(ctx, {
+                'delete': false,
+                'emoji': emojiCtrl.text.trim().isEmpty ? '💬' : emojiCtrl.text.trim(),
+                'question': qText,
+                'options': parsedOpts.isEmpty ? ['Так, усе добре'] : parsedOpts,
+              });
+            },
+            child: const Text('Зберегти'),
+          ),
+        ],
+      ),
+    );
+
+    if (result == null) return;
+
+    if (result['delete'] == true && existing != null) {
+      setState(() {
+        _questions = _questions.where((q) => q.id != existing.id).toList();
+      });
+      await _saveQuestions();
+      _showSnack('Запитання видалено');
+      return;
+    }
+
+    final emoji = result['emoji'].toString();
+    final question = result['question'].toString();
+    final options = List<String>.from(result['options'] as List);
+
+    setState(() {
+      if (existing == null) {
+        _questions = [
+          ..._questions,
+          CustomCheckQuestion(
+            id: 'q_${DateTime.now().millisecondsSinceEpoch}',
+            emoji: emoji,
+            question: question,
+            options: options,
+          ),
+        ];
+      } else {
+        _questions = _questions
+            .map((q) => q.id == existing.id
+                ? q.copyWith(emoji: emoji, question: question, options: options)
+                : q)
+            .toList();
+      }
+    });
+    await _saveQuestions();
+    _showSnack('Запитання та варіанти відповідей збережено');
+  }
+
+  Future<void> _answerQuestion(CustomCheckQuestion q, String chosenAnswer) async {
+    final today = _todayKey();
+    setState(() {
+      _questions = _questions
+          .map((item) => item.id == q.id
+              ? item.copyWith(lastAnswer: chosenAnswer, lastAnsweredDate: today)
+              : item)
+          .toList();
+    });
+    await _saveQuestions();
+
+    await _dispatchEvent(
+      {
+        'type': 'status',
+        'label': '${q.emoji} ${q.question}',
+        'message': 'Відповідь: $chosenAnswer',
+      },
+      '✓ Відповідь «$chosenAnswer» відправлено близьким',
+    );
+  }
+
+  Future<void> _pickReminderTime(int slotIndex) async {
+    final parts = _reminderTimes[slotIndex].split(':');
+    final initialHour = int.tryParse(parts[0]) ?? 12;
+    final initialMinute = int.tryParse(parts.length > 1 ? parts[1] : '0') ?? 0;
+
+    final picked = await showTimePicker(
+      context: context,
+      initialTime: TimeOfDay(hour: initialHour, minute: initialMinute),
+      helpText: 'Оберіть час нагадування #${slotIndex + 1}',
+    );
+
+    if (picked == null) return;
+    final formatted =
+        '${picked.hour.toString().padLeft(2, '0')}:${picked.minute.toString().padLeft(2, '0')}';
+
+    setState(() {
+      final updated = List<String>.from(_reminderTimes);
+      updated[slotIndex] = formatted;
+      _reminderTimes = updated;
+    });
+    await _saveScheduleSettings();
+    _showSnack('Час нагадування #${slotIndex + 1} змінено на $formatted');
   }
 
   void _openSosScreen() {
@@ -1196,19 +1513,21 @@ class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserv
                 'Таймер прогулянки',
                 style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
               ),
-              const SizedBox(height: 16),
+              const SizedBox(height: 14),
               Wrap(
                 spacing: 8,
-                children: [15, 30, 60].map((mins) {
+                runSpacing: 8,
+                alignment: WrapAlignment.center,
+                children: _walkPresetMinutes.map((mins) {
                   final selected = _selectedMins == mins;
                   return ChoiceChip(
-                    label: Text('$mins хв'),
+                    label: Text(_formatMinutesLabel(mins)),
                     selected: selected,
                     onSelected: (_) => _selectWalkMins(mins),
                   );
                 }).toList(),
               ),
-              const SizedBox(height: 24),
+              const SizedBox(height: 22),
               SizedBox(
                 width: 190,
                 height: 190,
@@ -1235,7 +1554,9 @@ class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserv
                           Text(
                             _timerRunning
                                 ? 'активний'
-                                : (_timerExpiredCheck ? 'час вийшов' : 'готовий'),
+                                : (_awaitingReturnConfirm
+                                    ? 'чекає підтвердження'
+                                    : (_timerExpiredCheck ? 'час вийшов' : 'готовий')),
                             style: const TextStyle(color: Color(0xFF6B7280)),
                           ),
                         ],
@@ -1244,7 +1565,7 @@ class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserv
                   ],
                 ),
               ),
-              const SizedBox(height: 24),
+              const SizedBox(height: 22),
               SizedBox(
                 width: double.infinity,
                 child: FilledButton.icon(
@@ -1255,7 +1576,7 @@ class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserv
                   onPressed: _sending ? null : _toggleWalkTimer,
                   icon: Icon(_timerRunning ? Icons.check_circle : Icons.play_arrow_rounded),
                   label: Text(
-                    _timerRunning ? 'Я в безпеці — зупинити' : 'Почати прогулянку',
+                    _timerRunning ? 'Я вдома — завершити прогулянку' : 'Пішов/пішла гуляти',
                     style: const TextStyle(fontWeight: FontWeight.w700),
                   ),
                 ),
@@ -1273,7 +1594,7 @@ class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserv
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       const Text(
-                        'Час прогулянки вийшов — чи все добре?',
+                        'Час вийшов: чи все добре та чи ви вже вдома?',
                         style: TextStyle(fontWeight: FontWeight.w800, color: Color(0xFF78350F)),
                       ),
                       const SizedBox(height: 10),
@@ -1281,15 +1602,64 @@ class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserv
                         children: [
                           Expanded(
                             child: FilledButton(
-                              onPressed: _confirmSafeAfterTimer,
-                              child: const Text('Так, я в безпеці'),
+                              onPressed: _confirmReturnedHome,
+                              child: const Text('Так, я вдома'),
                             ),
                           ),
                           const SizedBox(width: 8),
                           Expanded(
                             child: OutlinedButton(
-                              onPressed: _sendOverdueAlert,
-                              child: const Text('Повідомити близьких'),
+                              style: OutlinedButton.styleFrom(
+                                foregroundColor: const Color(0xFF991B1B),
+                                side: const BorderSide(color: Color(0xFF991B1B)),
+                              ),
+                              onPressed: _markNotHomeYet,
+                              child: const Text('Ні, ще не вдома'),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+              if (_awaitingReturnConfirm) ...[
+                const SizedBox(height: 16),
+                Container(
+                  padding: const EdgeInsets.all(14),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFFEF2F2),
+                    borderRadius: BorderRadius.circular(16),
+                    border: Border.all(color: const Color(0xFFEF4444)),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text(
+                        'Повідомлено близьким: людина ще не повернулася додому.',
+                        style: TextStyle(fontWeight: FontWeight.w800, color: Color(0xFF991B1B)),
+                      ),
+                      const SizedBox(height: 6),
+                      const Text(
+                        'Натисніть «Я вдома», коли повернетеся, або відкрийте SOS, якщо потрібна термінова допомога.',
+                        style: TextStyle(fontSize: 13, color: Color(0xFF7F1D1D)),
+                      ),
+                      const SizedBox(height: 12),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: FilledButton(
+                              style: FilledButton.styleFrom(backgroundColor: const Color(0xFF2F6F65)),
+                              onPressed: _confirmReturnedHome,
+                              child: const Text('Я вдома'),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: FilledButton(
+                              style: FilledButton.styleFrom(backgroundColor: const Color(0xFFB91C1C)),
+                              onPressed: _openSosScreen,
+                              child: const Text('Терміновий SOS'),
                             ),
                           ),
                         ],
@@ -1490,81 +1860,166 @@ class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserv
   }
 
   Widget _buildHabitsTab() {
+    final today = _todayKey();
+
     return ListView(
       padding: const EdgeInsets.all(16),
       children: [
+        // 1. Кількість разів на день і точний час нагадувань
         Container(
-          padding: const EdgeInsets.all(20),
+          padding: const EdgeInsets.all(18),
           decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(20)),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               const Text(
-                'Щоденна відмітка спокою',
+                'Розклад нагадувань за день',
                 style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800),
               ),
-              const SizedBox(height: 8),
+              const SizedBox(height: 6),
               const Text(
-                'Коротка щоденна відмітка для спокою родини без зайвих повідомлень.',
-                style: TextStyle(color: Color(0xFF5C6B66)),
+                'Оберіть скільки разів на день питати та вкажіть точний час, щоб нагадування не турбували вночі чи вранці.',
+                style: TextStyle(fontSize: 13, color: Color(0xFF5C6B66)),
               ),
-              const SizedBox(height: 16),
-              SizedBox(
-                width: double.infinity,
-                child: FilledButton.icon(
-                  style: FilledButton.styleFrom(
-                    backgroundColor: const Color(0xFF2F6F65),
-                    padding: const EdgeInsets.symmetric(vertical: 14),
-                  ),
-                  onPressed: () async {
-                    final today = _todayKey();
-                    final prefs = await SharedPreferences.getInstance();
-                    await prefs.setString('calm_last_check_date', today);
-                    setState(() {
-                      _lastCheckDate = today;
-                      _checkedToday = true;
-                    });
-                    await _dispatchEvent(
-                      {
-                        'type': 'status',
-                        'label': '🌿 Щоденна відмітка',
-                        'message': 'Сьогоднішня відмітка спокою виконана',
-                      },
-                      '✓ Повідомлення відправлено: щоденна відмітка',
-                    );
-                  },
-                  icon: Icon(_checkedToday ? Icons.check_circle : Icons.radio_button_unchecked),
-                  label: Text(
-                    _checkedToday ? 'Відмічено сьогодні ($_lastCheckDate)' : 'Відмітити «Я в нормі сьогодні»',
-                  ),
-                ),
-              ),
-              const SizedBox(height: 18),
+              const SizedBox(height: 14),
               const Text(
-                'Ритм нагадувань',
+                'Скільки разів на день:',
                 style: TextStyle(fontWeight: FontWeight.w700),
               ),
               const SizedBox(height: 8),
-              DropdownButtonFormField<String>(
-                value: _dailyReminderMode,
-                decoration: const InputDecoration(border: OutlineInputBorder()),
-                items: const [
-                  DropdownMenuItem(value: 'Раз на день (ввечері)', child: Text('Раз на день (ввечері)')),
-                  DropdownMenuItem(value: 'Вранці та ввечері', child: Text('Вранці та ввечері')),
-                  DropdownMenuItem(value: 'Лише вручну', child: Text('Лише вручну')),
-                ],
-                onChanged: (val) async {
-                  if (val == null) return;
-                  final prefs = await SharedPreferences.getInstance();
-                  await prefs.setString('calm_reminder_mode', val);
-                  setState(() => _dailyReminderMode = val);
-                },
+              Wrap(
+                spacing: 8,
+                children: [1, 2, 3].map((count) {
+                  final selected = _remindersPerDay == count;
+                  return ChoiceChip(
+                    label: Text('$count ${_countWord(count)}'),
+                    selected: selected,
+                    onSelected: (_) async {
+                      setState(() => _remindersPerDay = count);
+                      await _saveScheduleSettings();
+                      _showSnack('Встановлено $count ${_countWord(count)} на день');
+                    },
+                  );
+                }).toList(),
               ),
+              const SizedBox(height: 14),
+              const Text(
+                'Точний час спрацювання:',
+                style: TextStyle(fontWeight: FontWeight.w700),
+              ),
+              const SizedBox(height: 8),
+              ...List.generate(_remindersPerDay, (idx) {
+                return Padding(
+                  padding: const EdgeInsets.only(bottom: 8),
+                  child: OutlinedButton.icon(
+                    style: OutlinedButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                      alignment: Alignment.centerLeft,
+                    ),
+                    onPressed: () => _pickReminderTime(idx),
+                    icon: const Icon(Icons.access_time_rounded),
+                    label: Text(
+                      'Нагадування #${idx + 1}: о ${_reminderTimes[idx]}  (змінити час)',
+                      style: const TextStyle(fontWeight: FontWeight.w700),
+                    ),
+                  ),
+                );
+              }),
             ],
           ),
         ),
+        const SizedBox(height: 14),
+
+        // 2. Свої запитання, смайлики та варіанти відповідей
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            const Text(
+              'Запитання та варіанти відповідей',
+              style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800),
+            ),
+            FilledButton.icon(
+              onPressed: () => _openQuestionEditorDialog(),
+              icon: const Icon(Icons.add, size: 18),
+              label: const Text('Додати'),
+            ),
+          ],
+        ),
+        const SizedBox(height: 8),
+        ..._questions.map((q) {
+          final answeredToday = q.lastAnsweredDate == today && q.lastAnswer != null;
+          return Container(
+            margin: const EdgeInsets.only(bottom: 12),
+            padding: const EdgeInsets.all(16),
+            decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(20)),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(q.emoji, style: const TextStyle(fontSize: 26)),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            q.question,
+                            style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 15),
+                          ),
+                          if (answeredToday) ...[
+                            const SizedBox(height: 4),
+                            Text(
+                              'Сьогодні обрано: ${q.lastAnswer}',
+                              style: const TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w700,
+                                color: Color(0xFF2F6F65),
+                              ),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                    IconButton(
+                      tooltip: 'Змінити запитання або видалити',
+                      onPressed: () => _openQuestionEditorDialog(existing: q),
+                      icon: const Icon(Icons.edit_outlined, size: 20),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: q.options.map((opt) {
+                    final isPickedToday = answeredToday && q.lastAnswer == opt;
+                    return FilledButton.tonal(
+                      style: FilledButton.styleFrom(
+                        backgroundColor:
+                            isPickedToday ? const Color(0xFFD1FAE5) : const Color(0xFFF0F4F2),
+                        foregroundColor: const Color(0xFF1F3A34),
+                      ),
+                      onPressed: _sending ? null : () => _answerQuestion(q, opt),
+                      child: Text(
+                        opt,
+                        style: const TextStyle(fontWeight: FontWeight.w700),
+                      ),
+                    );
+                  }).toList(),
+                ),
+              ],
+            ),
+          );
+        }),
       ],
     );
+  }
+
+  String _countWord(int n) {
+    if (n == 1) return 'раз';
+    return 'рази';
   }
 }
 
