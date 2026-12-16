@@ -103,6 +103,42 @@ class StatusItem {
       );
 }
 
+class SentHistoryItem {
+  final String id;
+  final String emoji;
+  final String title;
+  final String sentMessage;
+  final int sentAt;
+  final bool isAlert;
+
+  const SentHistoryItem({
+    required this.id,
+    required this.emoji,
+    required this.title,
+    required this.sentMessage,
+    required this.sentAt,
+    this.isAlert = false,
+  });
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'emoji': emoji,
+        'title': title,
+        'sentMessage': sentMessage,
+        'sentAt': sentAt,
+        'isAlert': isAlert,
+      };
+
+  factory SentHistoryItem.fromJson(Map<String, dynamic> json) => SentHistoryItem(
+        id: (json['id'] ?? '').toString(),
+        emoji: (json['emoji'] ?? '✓').toString(),
+        title: (json['title'] ?? 'Статус').toString(),
+        sentMessage: (json['sentMessage'] ?? '').toString(),
+        sentAt: (json['sentAt'] as num?)?.toInt() ?? 0,
+        isAlert: json['isAlert'] == true,
+      );
+}
+
 class TrustedContact {
   final String id;
   final String name;
@@ -152,7 +188,7 @@ class InboxEventItem {
         isAlert: json['isAlert'] == true || json['type'] == 'silent_sos',
         senderId: (json['senderId'] ?? '').toString(),
         senderName: (json['senderName'] ?? 'Близька людина').toString(),
-        title: (json['title'] ?? 'Подія').toString(),
+        title: (json['title'] ?? 'Повідомлення').toString(),
         message: (json['message'] ?? '').toString(),
         createdAt: (json['createdAt'] as num?)?.toInt() ?? 0,
       );
@@ -245,14 +281,15 @@ class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserv
   String _deviceId = '';
   String _userName = '';
 
-  // Вкладка 1: Статуси та вхідні
+  // Вкладка 1: Статуси, вхідні та історія власних відправок
   List<StatusItem> _statuses = const [
     StatusItem(emoji: '🏡', title: 'Я вдома', message: 'Я вже вдома, все добре'),
-    StatusItem(emoji: '🌿', title: 'Добрався/лася', message: 'Добрався/лася на місце, усе спокійно'),
+    StatusItem(emoji: '🌿', title: 'На місці', message: 'Добрався/лася на місце, усе спокійно'),
     StatusItem(emoji: '🚶‍♀️', title: 'У дорозі', message: 'Вийшов/вийшла, тримаю зв’язок'),
-    StatusItem(emoji: '☕️', title: 'Все спокійно', message: 'На зв’язку, усе гаразд'),
+    StatusItem(emoji: '☕️', title: 'Все ок', message: 'На зв’язку, усе гаразд'),
   ];
   List<InboxEventItem> _inboxEvents = [];
+  List<SentHistoryItem> _sentHistory = [];
   String _lastSeenEventId = '';
   bool _sosDialogOpen = false;
   bool _sending = false;
@@ -305,7 +342,7 @@ class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserv
       _syncServerContacts();
     });
     _ticker = Timer.periodic(const Duration(seconds: 1), (_) => _onTick());
-    _inboxPoller = Timer.periodic(const Duration(seconds: 3), (_) => _pollInbox());
+    _inboxPoller = Timer.periodic(const Duration(seconds: 10), (_) => _pollInbox());
   }
 
   @override
@@ -329,6 +366,21 @@ class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserv
   String _todayKey() {
     final now = DateTime.now();
     return '${now.year}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')}';
+  }
+
+  String _formatTimestamp(int epochMillis) {
+    if (epochMillis <= 0) return '';
+    final dt = DateTime.fromMillisecondsSinceEpoch(epochMillis);
+    final now = DateTime.now();
+    final hh = dt.hour.toString().padLeft(2, '0');
+    final mm = dt.minute.toString().padLeft(2, '0');
+    final isToday = dt.year == now.year && dt.month == now.month && dt.day == now.day;
+    if (isToday) {
+      return 'сьогодні о $hh:$mm';
+    }
+    final dd = dt.day.toString().padLeft(2, '0');
+    final mo = dt.month.toString().padLeft(2, '0');
+    return '$dd.$mo о $hh:$mm';
   }
 
   String _formatMinutesLabel(int mins) {
@@ -385,6 +437,7 @@ class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserv
 
     final savedName = prefs.getString('calm_user_name') ?? '';
     final rawStatuses = prefs.getString('calm_statuses');
+    final rawSentHistory = prefs.getString('calm_sent_history');
     final rawContacts = prefs.getString('calm_contacts');
     final rawQuestions = prefs.getString('calm_custom_questions');
     final perDay = prefs.getInt('calm_reminders_per_day') ?? 2;
@@ -401,6 +454,16 @@ class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserv
               .map((e) => StatusItem.fromJson(Map<String, dynamic>.from(e as Map)))
               .toList();
         }
+      } catch (_) {}
+    }
+
+    List<SentHistoryItem> loadedHistory = [];
+    if (rawSentHistory != null && rawSentHistory.isNotEmpty) {
+      try {
+        final decoded = jsonDecode(rawSentHistory) as List<dynamic>;
+        loadedHistory = decoded
+            .map((e) => SentHistoryItem.fromJson(Map<String, dynamic>.from(e as Map)))
+            .toList();
       } catch (_) {}
     }
 
@@ -442,6 +505,7 @@ class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserv
       _userName = savedName;
       _nameController.text = savedName;
       _statuses = loadedStatuses;
+      _sentHistory = loadedHistory;
       _contacts = loadedContacts;
       _questions = loadedQuestions;
       _remindersPerDay = perDay.clamp(1, 3);
@@ -449,6 +513,42 @@ class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserv
       _lastSeenEventId = lastSeenId;
       _lastTriggeredSlotKey = lastSlot;
     });
+  }
+
+  Future<void> _saveSentHistory() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(
+      'calm_sent_history',
+      jsonEncode(_sentHistory.take(25).map((h) => h.toJson()).toList()),
+    );
+  }
+
+  Future<void> _recordSentHistory({
+    required String emoji,
+    required String title,
+    required String sentMessage,
+    bool isAlert = false,
+  }) async {
+    final item = SentHistoryItem(
+      id: 'sent_${DateTime.now().millisecondsSinceEpoch}',
+      emoji: emoji,
+      title: title,
+      sentMessage: sentMessage,
+      sentAt: DateTime.now().millisecondsSinceEpoch,
+      isAlert: isAlert,
+    );
+    if (!mounted) return;
+    setState(() {
+      _sentHistory = [item, ..._sentHistory].take(25).toList();
+    });
+    await _saveSentHistory();
+  }
+
+  Future<void> _clearSentHistory() async {
+    setState(() => _sentHistory = []);
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove('calm_sent_history');
+    _showSnack('Історію відправок очищено');
   }
 
   Future<void> _saveQuestions() async {
@@ -541,11 +641,12 @@ class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserv
         for (final ev in newOnes.reversed) {
           final senderLabel = _resolveContactDisplayName(ev.senderId, ev.senderName);
           final isSos = ev.isAlert || ev.type == 'silent_sos';
+          final primaryText = ev.message.isNotEmpty ? ev.message : ev.title;
 
           await showSystemNotification(
             id: ev.id.hashCode,
-            title: isSos ? '🚨 SOS від: $senderLabel' : 'Від $senderLabel: ${ev.title}',
-            body: ev.message.isNotEmpty ? ev.message : ev.title,
+            title: isSos ? '🚨 SOS від: $senderLabel' : 'Від $senderLabel',
+            body: primaryText,
             isSos: isSos,
           );
         }
@@ -557,15 +658,17 @@ class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserv
 
         final resolvedSender =
             _resolveContactDisplayName(alertEvent.senderId, alertEvent.senderName);
+        final resolvedText =
+            alertEvent.message.isNotEmpty ? alertEvent.message : alertEvent.title;
 
         if (alertEvent.isAlert || alertEvent.type == 'silent_sos') {
           _openIncomingSosAlert(
             senderName: resolvedSender,
-            detailMessage: '${alertEvent.title}: ${alertEvent.message}',
+            detailMessage: resolvedText,
           );
         } else {
           setState(() {
-            _lastBanner = 'Від $resolvedSender: ${alertEvent.title}';
+            _lastBanner = 'Від $resolvedSender: $resolvedText';
             _bannerIsSuccess = true;
           });
         }
@@ -626,7 +729,14 @@ class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserv
     );
   }
 
-  Future<bool> _dispatchEvent(Map<String, dynamic> payload, String successText) async {
+  Future<bool> _dispatchEvent(
+    Map<String, dynamic> payload,
+    String successText, {
+    String? historyEmoji,
+    String? historyTitle,
+    String? historyMessage,
+    bool historyIsAlert = false,
+  }) async {
     setState(() {
       _sending = true;
       _bannerIsSuccess = false;
@@ -654,6 +764,14 @@ class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserv
           _bannerIsSuccess = true;
         });
         _showSnack(successText);
+        if (historyTitle != null) {
+          await _recordSentHistory(
+            emoji: historyEmoji ?? '✓',
+            title: historyTitle,
+            sentMessage: historyMessage ?? '',
+            isAlert: historyIsAlert,
+          );
+        }
         return true;
       } else {
         setState(() {
@@ -747,10 +865,14 @@ class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserv
       await _dispatchEvent(
         {'type': 'walk_timer_stop'},
         '✓ Повідомлення відправлено: прогулянку завершено',
+        historyEmoji: '✅',
+        historyTitle: 'Прогулянку завершено',
+        historyMessage: 'Усе спокійно, на зв’язку',
       );
     } else {
       final total = _selectedMins * 60;
       final endAt = DateTime.now().add(Duration(seconds: total)).millisecondsSinceEpoch;
+      final label = _formatMinutesLabel(_selectedMins);
       setState(() {
         _totalSeconds = total;
         _remainingSeconds = total;
@@ -764,7 +886,10 @@ class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserv
           'durationMinutes': _selectedMins,
           'endAt': endAt,
         },
-        '✓ Повідомлення відправлено: прогулянка на ${_formatMinutesLabel(_selectedMins)}',
+        '✓ Повідомлення відправлено: прогулянка на $label',
+        historyEmoji: '🚶‍♀️',
+        historyTitle: 'Прогулянка ($label)',
+        historyMessage: 'Таймер прогулянки запущено на $label',
       );
     }
   }
@@ -781,6 +906,9 @@ class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserv
         'message': 'Добрався/лася додому, усе спокійно',
       },
       '✓ Повідомлення відправлено: я вдома, усе добре',
+      historyEmoji: '🏡',
+      historyTitle: 'Повернення додому',
+      historyMessage: 'Добрався/лася додому, усе спокійно',
     );
   }
 
@@ -797,6 +925,10 @@ class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserv
         'message': 'Час прогулянки вийшов — людина ще не підтвердила повернення додому',
       },
       '✓ Відправлено сповіщення близьким: ще не вдома',
+      historyEmoji: '⏱',
+      historyTitle: 'Ще не вдома',
+      historyMessage: 'Час прогулянки вийшов — ще не вдома',
+      historyIsAlert: true,
     );
   }
 
@@ -936,12 +1068,14 @@ class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserv
             const SizedBox(height: 8),
             TextField(
               controller: titleCtrl,
-              decoration: const InputDecoration(labelText: 'Назва (напр. На місці)'),
+              decoration: const InputDecoration(labelText: 'Назва на картці (видна тільки вам)'),
             ),
             const SizedBox(height: 8),
             TextField(
               controller: msgCtrl,
-              decoration: const InputDecoration(labelText: 'Текст повідомлення'),
+              decoration: const InputDecoration(
+                labelText: 'Текст повідомлення (прийде близьким)',
+              ),
             ),
           ],
         ),
@@ -997,12 +1131,14 @@ class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserv
             const SizedBox(height: 8),
             TextField(
               controller: titleCtrl,
-              decoration: const InputDecoration(labelText: 'Назва статусу'),
+              decoration: const InputDecoration(labelText: 'Назва на картці (видна тільки вам)'),
             ),
             const SizedBox(height: 8),
             TextField(
               controller: msgCtrl,
-              decoration: const InputDecoration(labelText: 'Текст повідомлення'),
+              decoration: const InputDecoration(
+                labelText: 'Текст повідомлення (прийде близьким)',
+              ),
             ),
           ],
         ),
@@ -1174,10 +1310,13 @@ class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserv
     await _dispatchEvent(
       {
         'type': 'status',
-        'label': '${q.emoji} ${q.question}',
-        'message': 'Відповідь: $chosenAnswer',
+        'label': 'Повідомлення',
+        'message': chosenAnswer,
       },
       '✓ Відповідь «$chosenAnswer» відправлено близьким',
+      historyEmoji: q.emoji,
+      historyTitle: q.question,
+      historyMessage: chosenAnswer,
     );
   }
 
@@ -1217,6 +1356,10 @@ class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserv
           onSendSos: () => _dispatchEvent(
             {'type': 'silent_sos'},
             '🚨 СИГНАЛ SOS ВІДПРАВЛЕНО БЛИЗЬКИМ',
+            historyEmoji: '🚨',
+            historyTitle: 'СИГНАЛ SOS',
+            historyMessage: 'Потрібна термінова увага та зв’язок',
+            historyIsAlert: true,
           ),
         ),
       ),
@@ -1308,16 +1451,17 @@ class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserv
       children: [
         AnimatedContainer(
           duration: const Duration(milliseconds: 250),
-          padding: const EdgeInsets.all(14),
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
           decoration: BoxDecoration(
             color: _bannerIsSuccess ? const Color(0xFFD1FAE5) : const Color(0xFFE7F2EE),
-            borderRadius: BorderRadius.circular(18),
+            borderRadius: BorderRadius.circular(16),
             border: _bannerIsSuccess ? Border.all(color: const Color(0xFF10B981)) : null,
           ),
           child: Row(
             children: [
               Icon(
                 _bannerIsSuccess ? Icons.check_circle_rounded : Icons.verified_user_rounded,
+                size: 20,
                 color: _bannerIsSuccess ? const Color(0xFF047857) : const Color(0xFF2F6F65),
               ),
               const SizedBox(width: 10),
@@ -1326,6 +1470,7 @@ class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserv
                   _lastBanner,
                   style: TextStyle(
                     fontWeight: FontWeight.w700,
+                    fontSize: 13,
                     color: _bannerIsSuccess ? const Color(0xFF065F46) : const Color(0xFF1F3A34),
                   ),
                 ),
@@ -1333,13 +1478,13 @@ class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserv
             ],
           ),
         ),
-        const SizedBox(height: 16),
+        const SizedBox(height: 12),
         Row(
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
             const Text(
               'Швидкі статуси',
-              style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800),
+              style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800),
             ),
             TextButton.icon(
               onPressed: _addCustomStatusDialog,
@@ -1348,79 +1493,67 @@ class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserv
             ),
           ],
         ),
-        const SizedBox(height: 8),
+        const SizedBox(height: 6),
         GridView.builder(
           shrinkWrap: true,
           physics: const NeverScrollableScrollPhysics(),
           itemCount: _statuses.length,
           gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
             crossAxisCount: 2,
-            mainAxisSpacing: 12,
-            crossAxisSpacing: 12,
-            childAspectRatio: 1.22,
+            mainAxisSpacing: 8,
+            crossAxisSpacing: 8,
+            childAspectRatio: 2.35,
           ),
           itemBuilder: (context, index) {
             final item = _statuses[index];
             return InkWell(
-              borderRadius: BorderRadius.circular(20),
+              borderRadius: BorderRadius.circular(16),
               onTap: _sending
                   ? null
                   : () => _dispatchEvent(
                         {
                           'type': 'status',
-                          'label': '${item.emoji} ${item.title}',
+                          'label': 'Повідомлення',
                           'message': item.message,
                         },
-                        '✓ Повідомлення відправлено: ${item.title}',
+                        '✓ Відправлено (${item.title})',
+                        historyEmoji: item.emoji,
+                        historyTitle: item.title,
+                        historyMessage: item.message,
                       ),
               child: Container(
-                padding: const EdgeInsets.fromLTRB(14, 10, 8, 14),
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
                 decoration: BoxDecoration(
                   color: Colors.white,
-                  borderRadius: BorderRadius.circular(20),
+                  borderRadius: BorderRadius.circular(16),
                 ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                child: Row(
                   children: [
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      children: [
-                        Text(item.emoji, style: const TextStyle(fontSize: 28)),
-                        IconButton(
-                          tooltip: 'Змінити або видалити',
-                          visualDensity: VisualDensity.compact,
-                          padding: EdgeInsets.zero,
-                          constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
-                          icon: const Icon(
-                            Icons.edit_outlined,
-                            size: 18,
-                            color: Color(0xFF6B7280),
-                          ),
-                          onPressed: () => _editOrDeleteStatusDialog(index),
+                    Text(item.emoji, style: const TextStyle(fontSize: 22)),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        item.title,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontWeight: FontWeight.w800,
+                          fontSize: 14,
+                          height: 1.15,
                         ),
-                      ],
-                    ),
-                    Padding(
-                      padding: const EdgeInsets.only(right: 6),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            item.title,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 15),
-                          ),
-                          const SizedBox(height: 2),
-                          Text(
-                            item.message,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(fontSize: 12, color: Color(0xFF6B7280)),
-                          ),
-                        ],
                       ),
+                    ),
+                    IconButton(
+                      tooltip: 'Змінити або видалити',
+                      visualDensity: VisualDensity.compact,
+                      padding: EdgeInsets.zero,
+                      constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                      icon: const Icon(
+                        Icons.edit_outlined,
+                        size: 16,
+                        color: Color(0xFF9CA3AF),
+                      ),
+                      onPressed: () => _editOrDeleteStatusDialog(index),
                     ),
                   ],
                 ),
@@ -1428,47 +1561,51 @@ class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserv
             );
           },
         ),
-        const SizedBox(height: 18),
+        const SizedBox(height: 16),
         Row(
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
             const Text(
               'Останні сигнали від близьких',
-              style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800),
+              style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800),
             ),
             IconButton(
               tooltip: 'Оновити зараз',
               onPressed: _pollInbox,
-              icon: const Icon(Icons.refresh_rounded),
+              icon: const Icon(Icons.refresh_rounded, size: 20),
             ),
           ],
         ),
-        const SizedBox(height: 6),
+        const SizedBox(height: 4),
         if (_inboxEvents.isEmpty)
           Container(
-            padding: const EdgeInsets.all(16),
-            decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(18)),
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(16)),
             child: const Text(
-              'Поки немає вхідних відміток. Коли близькі надішлють статус або SOS, вони з’являться тут.',
-              style: TextStyle(color: Color(0xFF6B7280)),
+              'Поки немає вхідних відміток. Коли близькі надішлють повідомлення або SOS, вони з’являться тут.',
+              style: TextStyle(color: Color(0xFF6B7280), fontSize: 13),
             ),
           )
         else
-          ..._inboxEvents.take(8).map((ev) {
+          ..._inboxEvents.take(10).map((ev) {
             final senderDisplay = _resolveContactDisplayName(ev.senderId, ev.senderName);
+            final displayBody = ev.message.isNotEmpty ? ev.message : ev.title;
+            final timeStr = _formatTimestamp(ev.createdAt);
+
             return Container(
-              margin: const EdgeInsets.only(bottom: 10),
-              padding: const EdgeInsets.all(14),
+              margin: const EdgeInsets.only(bottom: 8),
+              padding: const EdgeInsets.all(13),
               decoration: BoxDecoration(
                 color: ev.isAlert ? const Color(0xFFFEF2F2) : Colors.white,
-                borderRadius: BorderRadius.circular(18),
+                borderRadius: BorderRadius.circular(16),
                 border: ev.isAlert ? Border.all(color: const Color(0xFFEF4444)) : null,
               ),
               child: Row(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Icon(
-                    ev.isAlert ? Icons.warning_amber_rounded : Icons.notifications_none_rounded,
+                    ev.isAlert ? Icons.warning_amber_rounded : Icons.chat_bubble_outline_rounded,
+                    size: 20,
                     color: ev.isAlert ? const Color(0xFFB91C1C) : const Color(0xFF2F6F65),
                   ),
                   const SizedBox(width: 10),
@@ -1476,32 +1613,108 @@ class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserv
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Text(
-                          'Від: $senderDisplay',
-                          style: const TextStyle(
-                            fontSize: 12,
-                            fontWeight: FontWeight.w800,
-                            color: Color(0xFF2F6F65),
-                          ),
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            Expanded(
+                              child: Text(
+                                'Від: $senderDisplay',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w800,
+                                  color: ev.isAlert
+                                      ? const Color(0xFFB91C1C)
+                                      : const Color(0xFF2F6F65),
+                                ),
+                              ),
+                            ),
+                            if (timeStr.isNotEmpty)
+                              Text(
+                                timeStr,
+                                style: const TextStyle(
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w600,
+                                  color: Color(0xFF6B7280),
+                                ),
+                              ),
+                          ],
                         ),
-                        const SizedBox(height: 2),
+                        const SizedBox(height: 4),
                         Text(
-                          ev.title,
+                          displayBody,
                           style: TextStyle(
-                            fontWeight: FontWeight.w800,
+                            fontSize: 14,
+                            fontWeight: FontWeight.w700,
                             color: ev.isAlert ? const Color(0xFF991B1B) : const Color(0xFF111827),
                           ),
                         ),
-                        if (ev.message.isNotEmpty) ...[
-                          const SizedBox(height: 2),
-                          Text(
-                            ev.message,
-                            style: const TextStyle(fontSize: 13, color: Color(0xFF374151)),
-                          ),
-                        ],
                       ],
                     ),
                   ),
+                ],
+              ),
+            );
+          }),
+        const SizedBox(height: 16),
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            const Text(
+              'Історія моїх відправок',
+              style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800),
+            ),
+            if (_sentHistory.isNotEmpty)
+              TextButton(
+                onPressed: _clearSentHistory,
+                child: const Text('Очистити', style: TextStyle(fontSize: 12)),
+              ),
+          ],
+        ),
+        const SizedBox(height: 4),
+        if (_sentHistory.isEmpty)
+          Container(
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(16)),
+            child: const Text(
+              'Тут зберігатиметься ваш журнал відправлених статусів і час відправки.',
+              style: TextStyle(color: Color(0xFF6B7280), fontSize: 13),
+            ),
+          )
+        else
+          ..._sentHistory.take(8).map((item) {
+            final timeStr = _formatTimestamp(item.sentAt);
+            return Container(
+              margin: const EdgeInsets.only(bottom: 8),
+              padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 10),
+              decoration: BoxDecoration(
+                color: item.isAlert ? const Color(0xFFFEF2F2) : Colors.white,
+                borderRadius: BorderRadius.circular(14),
+              ),
+              child: Row(
+                children: [
+                  Text(item.emoji, style: const TextStyle(fontSize: 18)),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      item.title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontWeight: FontWeight.w700,
+                        fontSize: 13,
+                        color: item.isAlert ? const Color(0xFF991B1B) : const Color(0xFF1F2937),
+                      ),
+                    ),
+                  ),
+                  if (timeStr.isNotEmpty)
+                    Text(
+                      timeStr,
+                      style: const TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w600,
+                        color: Color(0xFF6B7280),
+                      ),
+                    ),
                 ],
               ),
             );
