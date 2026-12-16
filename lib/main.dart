@@ -275,11 +275,20 @@ class CalmHomeShell extends StatefulWidget {
 }
 
 class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserver {
+  // Нижня навігація: 0 - Головна, 1 - Прогулянка, 2 - Звички, 3 - Мій профіль
   int _tabIndex = 0;
+
+  // Внутрішній перемикач у вкладці "Мій профіль": 0 - Близькі, 1 - Відновити, 2 - ПРО і безпека
+  int _profileSectionIndex = 0;
 
   // Профіль користувача
   String _deviceId = '';
   String _userName = '';
+
+  // Стан ПРО-функцій і каркасів налаштувань
+  bool _isProActive = false;
+  bool _disguiseDesignEnabled = false;
+  bool _geolocationEnabled = false;
 
   // Вкладка 1: Статуси, вхідні та історія власних відправок
   List<StatusItem> _statuses = const [
@@ -296,7 +305,7 @@ class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserv
   String _lastBanner = 'Натисніть статус, щоб надіслати близьким';
   bool _bannerIsSuccess = false;
 
-  // Вкладка 2: Таймер прогулянки (15 хв, 30 хв, 1 год = 60 хв, 2 год = 120 хв)
+  // Вкладка 2: Таймер прогулянки
   static const List<int> _walkPresetMinutes = [15, 30, 60, 120];
   int _selectedMins = 15;
   int _totalSeconds = 15 * 60;
@@ -307,14 +316,7 @@ class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserv
   Timer? _ticker;
   Timer? _inboxPoller;
 
-  // Вкладка 3: Близькі та 6-значний код
-  String? _generatedCode;
-  final TextEditingController _joinCodeController = TextEditingController();
-  final TextEditingController _nameController = TextEditingController();
-  List<TrustedContact> _contacts = [];
-  String _linkStatus = '';
-
-  // Вкладка 4: Запитання, відповіді та розклад нагадувань
+  // Вкладка 3: Звички та нагадування
   int _remindersPerDay = 2;
   List<String> _reminderTimes = ['11:00', '20:00', '22:00'];
   String _lastTriggeredSlotKey = '';
@@ -332,6 +334,16 @@ class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserv
       options: ['Так, усе в нормі', 'Ще ні, скоро буду'],
     ),
   ];
+
+  // Вкладка 4: Мій профіль (Близькі, Відновити, ПРО)
+  String? _generatedCode;
+  final TextEditingController _joinCodeController = TextEditingController();
+  final TextEditingController _nameController = TextEditingController();
+  final TextEditingController _restoreCodeController = TextEditingController();
+  List<TrustedContact> _contacts = [];
+  String _linkStatus = '';
+  String? _backupCode;
+  String _backupStatus = '';
 
   @override
   void initState() {
@@ -352,6 +364,7 @@ class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserv
     _inboxPoller?.cancel();
     _joinCodeController.dispose();
     _nameController.dispose();
+    _restoreCodeController.dispose();
     super.dispose();
   }
 
@@ -436,6 +449,11 @@ class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserv
     }
 
     final savedName = prefs.getString('calm_user_name') ?? '';
+    final savedBackupCode = prefs.getString('calm_backup_code');
+    final savedPro = prefs.getBool('calm_is_pro') ?? false;
+    final savedDisguise = prefs.getBool('calm_disguise_design') ?? false;
+    final savedGeo = prefs.getBool('calm_geolocation_enabled') ?? false;
+
     final rawStatuses = prefs.getString('calm_statuses');
     final rawSentHistory = prefs.getString('calm_sent_history');
     final rawContacts = prefs.getString('calm_contacts');
@@ -504,6 +522,10 @@ class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserv
       _deviceId = devId;
       _userName = savedName;
       _nameController.text = savedName;
+      _backupCode = savedBackupCode;
+      _isProActive = savedPro;
+      _disguiseDesignEnabled = savedDisguise;
+      _geolocationEnabled = savedGeo;
       _statuses = loadedStatuses;
       _sentHistory = loadedHistory;
       _contacts = loadedContacts;
@@ -1049,6 +1071,140 @@ class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserv
     }
   }
 
+  Future<void> _createBackupCode() async {
+    if (_deviceId.isEmpty) return;
+    setState(() => _backupStatus = 'Зберігаємо резервний код...');
+
+    try {
+      final res = await http.post(
+        Uri.parse('$kWorkerUrl/backup/create'),
+        headers: {'Content-Type': 'application/json'},
+        body: jsonEncode({
+          'userId': _deviceId,
+          'userName': _userName.trim(),
+          'contacts': _contacts.map((c) => c.toJson()).toList(),
+        }),
+      );
+
+      if (res.statusCode >= 200 && res.statusCode < 300) {
+        final decoded = jsonDecode(res.body);
+        if (decoded is Map && decoded['backupCode'] != null) {
+          final code = decoded['backupCode'].toString().trim();
+          final prefs = await SharedPreferences.getInstance();
+          await prefs.setString('calm_backup_code', code);
+
+          if (!mounted) return;
+          setState(() {
+            _backupCode = code;
+            _backupStatus =
+                'Збережіть цей код — за ним можна відновити профіль і контакти на іншому телефоні.';
+          });
+          _showSnack('Код відновлення готовий');
+          return;
+        }
+      }
+    } catch (_) {}
+
+    if (!mounted) return;
+    setState(() => _backupStatus = 'Не вдалося створити код. Перевірте з’єднання.');
+  }
+
+  Future<void> _restoreFromBackupCode() async {
+    final code = _restoreCodeController.text.trim().toUpperCase();
+    if (code.isEmpty) {
+      setState(() => _backupStatus = 'Введіть код відновлення');
+      return;
+    }
+
+    setState(() => _backupStatus = 'Відновлюємо профіль та контакти...');
+
+    try {
+      final res = await http.post(
+        Uri.parse('$kWorkerUrl/backup/restore'),
+        headers: {'Content-Type': 'application/json'},
+        body: jsonEncode({'backupCode': code}),
+      );
+
+      if (res.statusCode >= 200 && res.statusCode < 300) {
+        final decoded = jsonDecode(res.body);
+        if (decoded is Map && decoded['userId'] != null) {
+          final restoredId = decoded['userId'].toString().trim();
+          final restoredName = (decoded['userName'] ?? '').toString().trim();
+          final rawContacts = decoded['contacts'];
+
+          final restoredContacts = <TrustedContact>[];
+          if (rawContacts is List) {
+            for (final item in rawContacts) {
+              if (item is Map) {
+                final id = (item['chatId'] ?? item['id'] ?? '').toString().trim();
+                final name = (item['name'] ?? 'Близька людина').toString().trim();
+                if (id.isNotEmpty) {
+                  restoredContacts.add(TrustedContact(id: id, name: name));
+                }
+              }
+            }
+          }
+
+          final prefs = await SharedPreferences.getInstance();
+          await prefs.setString('calm_device_id', restoredId);
+          await prefs.setString('calm_backup_code', code);
+          if (restoredName.isNotEmpty) {
+            await prefs.setString('calm_user_name', restoredName);
+          }
+
+          if (!mounted) return;
+          setState(() {
+            _deviceId = restoredId;
+            _backupCode = code;
+            if (restoredName.isNotEmpty) {
+              _userName = restoredName;
+              _nameController.text = restoredName;
+            }
+            if (restoredContacts.isNotEmpty) {
+              _contacts = restoredContacts;
+            }
+            _lastSeenEventId = '';
+            _backupStatus = '✅ Профіль відновлено! Контактів: ${_contacts.length}';
+          });
+
+          await _saveContacts();
+          _restoreCodeController.clear();
+          await _syncServerContacts();
+          await _pollInbox();
+          _showSnack('Профіль і контакти відновлено');
+          return;
+        }
+      }
+    } catch (_) {}
+
+    if (!mounted) return;
+    setState(() => _backupStatus = 'Код не знайдено або сталася помилка з’єднання');
+  }
+
+  Future<void> _toggleDisguiseDesign(bool value) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool('calm_disguise_design', value);
+    if (!mounted) return;
+    setState(() => _disguiseDesignEnabled = value);
+    _showSnack(
+      value
+          ? 'Режим конспірації увімкнено (каркас збережено)'
+          : 'Стандартний вигляд увімкнено',
+    );
+  }
+
+  Future<void> _toggleGeolocation(bool value) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool('calm_geolocation_enabled', value);
+    if (!mounted) return;
+    setState(() => _geolocationEnabled = value);
+    _showSnack(
+      value
+          ? 'Геолокацію підготовлено до роботи (каркас)'
+          : 'Геолокацію вимкнено',
+    );
+  }
+
   Future<void> _addCustomStatusDialog() async {
     final titleCtrl = TextEditingController();
     final msgCtrl = TextEditingController();
@@ -1377,8 +1533,8 @@ class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserv
     final pages = [
       _buildHomeTab(),
       _buildWalkTab(),
-      _buildContactsTab(),
       _buildHabitsTab(),
+      _buildMyProfileTab(),
     ];
 
     return Scaffold(
@@ -1388,9 +1544,9 @@ class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserv
         title: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const Text(
-              'Calm Tracker',
-              style: TextStyle(fontWeight: FontWeight.w800, fontSize: 20),
+            Text(
+              _disguiseDesignEnabled ? 'Щоденник звичок' : 'Calm Tracker',
+              style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 20),
             ),
             Text(
               '${_effectiveSenderName()} • Близьких: ${_contacts.length}',
@@ -1431,14 +1587,14 @@ class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserv
             label: 'Прогулянка',
           ),
           NavigationDestination(
-            icon: Icon(Icons.people_outline),
-            selectedIcon: Icon(Icons.people_rounded),
-            label: 'Близькі',
-          ),
-          NavigationDestination(
             icon: Icon(Icons.self_improvement_outlined),
             selectedIcon: Icon(Icons.self_improvement_rounded),
             label: 'Звички',
+          ),
+          NavigationDestination(
+            icon: Icon(Icons.person_outline_rounded),
+            selectedIcon: Icon(Icons.person_rounded),
+            label: 'Мій профіль',
           ),
         ],
       ),
@@ -1903,190 +2059,6 @@ class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserv
     );
   }
 
-  Widget _buildContactsTab() {
-    return ListView(
-      padding: const EdgeInsets.all(16),
-      children: [
-        Container(
-          padding: const EdgeInsets.all(16),
-          decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(20)),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Text(
-                'Ваш профіль',
-                style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800),
-              ),
-              const SizedBox(height: 4),
-              Text(
-                'ID пристрою: $_deviceId',
-                style: const TextStyle(fontSize: 12, color: Color(0xFF6B7280)),
-              ),
-              const SizedBox(height: 10),
-              Row(
-                children: [
-                  Expanded(
-                    child: TextField(
-                      controller: _nameController,
-                      decoration: const InputDecoration(
-                        labelText: 'Ваше ім’я (напр. Саша або Мама)',
-                        border: OutlineInputBorder(),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  FilledButton(
-                    onPressed: _saveProfileName,
-                    child: const Text('Зберегти'),
-                  ),
-                ],
-              ),
-            ],
-          ),
-        ),
-        const SizedBox(height: 14),
-        Container(
-          padding: const EdgeInsets.all(16),
-          decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(20)),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Text(
-                'З’єднання за 6-значним кодом',
-                style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800),
-              ),
-              const SizedBox(height: 8),
-              const Text(
-                'Створіть код і продиктуйте мамі чи тату — або введіть їхній 6-значний код нижче.',
-                style: TextStyle(fontSize: 13, color: Color(0xFF5C6B66)),
-              ),
-              const SizedBox(height: 12),
-              FilledButton.icon(
-                onPressed: _generateSixDigitCode,
-                icon: const Icon(Icons.key_rounded),
-                label: const Text('Створити 6-значний код'),
-              ),
-              if (_generatedCode != null) ...[
-                const SizedBox(height: 12),
-                Container(
-                  width: double.infinity,
-                  padding: const EdgeInsets.all(14),
-                  decoration: BoxDecoration(
-                    color: const Color(0xFFE7F2EE),
-                    borderRadius: BorderRadius.circular(14),
-                  ),
-                  child: Column(
-                    children: [
-                      const Text('Ваш код запрошення:', style: TextStyle(fontSize: 12)),
-                      const SizedBox(height: 4),
-                      Text(
-                        _generatedCode!,
-                        style: const TextStyle(
-                          fontSize: 28,
-                          fontWeight: FontWeight.w900,
-                          letterSpacing: 6,
-                          color: Color(0xFF1F3A34),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-              const SizedBox(height: 14),
-              Row(
-                children: [
-                  Expanded(
-                    child: TextField(
-                      controller: _joinCodeController,
-                      keyboardType: TextInputType.number,
-                      maxLength: 6,
-                      decoration: const InputDecoration(
-                        counterText: '',
-                        labelText: 'Ввести код близької людини',
-                        hintText: '123456',
-                        border: OutlineInputBorder(),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  FilledButton(
-                    onPressed: _redeemSixDigitCode,
-                    child: const Text('Додати'),
-                  ),
-                ],
-              ),
-              if (_linkStatus.isNotEmpty) ...[
-                const SizedBox(height: 10),
-                Text(
-                  _linkStatus,
-                  style: const TextStyle(fontWeight: FontWeight.w600, color: Color(0xFF2F6F65)),
-                ),
-              ],
-            ],
-          ),
-        ),
-        const SizedBox(height: 14),
-        Container(
-          padding: const EdgeInsets.all(16),
-          decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(20)),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  const Text(
-                    'Підключені близькі',
-                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800),
-                  ),
-                  IconButton(
-                    tooltip: 'Оновити список',
-                    onPressed: _syncServerContacts,
-                    icon: const Icon(Icons.sync_rounded),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 8),
-              if (_contacts.isEmpty)
-                const Text(
-                  'Поки немає підключених контактів. Додайте маму або тата за 6-значним кодом.',
-                  style: TextStyle(color: Color(0xFF6B7280)),
-                )
-              else
-                ...List.generate(_contacts.length, (i) {
-                  final c = _contacts[i];
-                  return ListTile(
-                    contentPadding: EdgeInsets.zero,
-                    leading: const CircleAvatar(child: Icon(Icons.person_rounded)),
-                    title: Text(c.name, style: const TextStyle(fontWeight: FontWeight.w700)),
-                    subtitle: Text(c.id),
-                    trailing: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        IconButton(
-                          tooltip: 'Перейменувати',
-                          onPressed: () => _renameContact(i),
-                          icon: const Icon(Icons.edit_outlined),
-                        ),
-                        IconButton(
-                          tooltip: 'Видалити',
-                          onPressed: () async {
-                            setState(() => _contacts.removeAt(i));
-                            await _saveContacts();
-                          },
-                          icon: const Icon(Icons.delete_outline),
-                        ),
-                      ],
-                    ),
-                  );
-                }),
-            ],
-          ),
-        ),
-      ],
-    );
-  }
-
   Widget _buildHabitsTab() {
     final today = _todayKey();
 
@@ -2238,6 +2210,423 @@ class _CalmHomeShellState extends State<CalmHomeShell> with WidgetsBindingObserv
             ),
           );
         }),
+      ],
+    );
+  }
+
+  Widget _buildMyProfileTab() {
+    return ListView(
+      padding: const EdgeInsets.all(16),
+      children: [
+        // 1. Шапка профілю + індикатор ПРО-статусу
+        Container(
+          padding: const EdgeInsets.all(16),
+          decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(20)),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  const Text(
+                    'Мій профіль',
+                    style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800),
+                  ),
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                    decoration: BoxDecoration(
+                      color: _isProActive ? const Color(0xFFD1FAE5) : const Color(0xFFF3F4F6),
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                    child: Text(
+                      _isProActive ? 'ПРО АКТИВНИЙ' : 'БАЗОВИЙ ПЛАН',
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w800,
+                        color: _isProActive ? const Color(0xFF065F46) : const Color(0xFF4B5563),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 4),
+              Text(
+                'ID пристрою: $_deviceId',
+                style: const TextStyle(fontSize: 12, color: Color(0xFF6B7280)),
+              ),
+              const SizedBox(height: 10),
+              Row(
+                children: [
+                  Expanded(
+                    child: TextField(
+                      controller: _nameController,
+                      decoration: const InputDecoration(
+                        labelText: 'Ваше ім’я (напр. Саша або Мама)',
+                        border: OutlineInputBorder(),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  FilledButton(
+                    onPressed: _saveProfileName,
+                    child: const Text('Зберегти'),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 12),
+
+        // 2. Перемикач вкладок усередині профілю: Близькі / Відновити / ПРО і захист
+        SegmentedButton<int>(
+          segments: const [
+            ButtonSegment<int>(
+              value: 0,
+              icon: Icon(Icons.people_outline, size: 18),
+              label: Text('Близькі'),
+            ),
+            ButtonSegment<int>(
+              value: 1,
+              icon: Icon(Icons.restore_rounded, size: 18),
+              label: Text('Відновити'),
+            ),
+            ButtonSegment<int>(
+              value: 2,
+              icon: Icon(Icons.workspace_premium_outlined, size: 18),
+              label: Text('ПРО'),
+            ),
+          ],
+          selected: {_profileSectionIndex},
+          onSelectionChanged: (selection) {
+            setState(() => _profileSectionIndex = selection.first);
+          },
+        ),
+        const SizedBox(height: 12),
+
+        // 3. Вміст обраної підвкладки
+        if (_profileSectionIndex == 0) ...[
+          _buildInviteAndContactsSection(),
+        ] else if (_profileSectionIndex == 1) ...[
+          _buildRestoreProfileSection(),
+        ] else ...[
+          _buildProAndPrivacySection(),
+        ],
+      ],
+    );
+  }
+
+  Widget _buildInviteAndContactsSection() {
+    return Column(
+      children: [
+        Container(
+          padding: const EdgeInsets.all(16),
+          decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(20)),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                'Запросити близьких людей',
+                style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800),
+              ),
+              const SizedBox(height: 6),
+              const Text(
+                'Створіть 6-значний код для близької людини або введіть її код нижче.',
+                style: TextStyle(fontSize: 13, color: Color(0xFF5C6B66)),
+              ),
+              const SizedBox(height: 12),
+              FilledButton.icon(
+                onPressed: _generateSixDigitCode,
+                icon: const Icon(Icons.key_rounded),
+                label: const Text('Створити 6-значний код'),
+              ),
+              if (_generatedCode != null) ...[
+                const SizedBox(height: 12),
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(14),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFE7F2EE),
+                    borderRadius: BorderRadius.circular(14),
+                  ),
+                  child: Column(
+                    children: [
+                      const Text('Ваш код запрошення:', style: TextStyle(fontSize: 12)),
+                      const SizedBox(height: 4),
+                      Text(
+                        _generatedCode!,
+                        style: const TextStyle(
+                          fontSize: 28,
+                          fontWeight: FontWeight.w900,
+                          letterSpacing: 6,
+                          color: Color(0xFF1F3A34),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+              const SizedBox(height: 14),
+              Row(
+                children: [
+                  Expanded(
+                    child: TextField(
+                      controller: _joinCodeController,
+                      keyboardType: TextInputType.number,
+                      maxLength: 6,
+                      decoration: const InputDecoration(
+                        counterText: '',
+                        labelText: 'Ввести код близької людини',
+                        hintText: '123456',
+                        border: OutlineInputBorder(),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  FilledButton(
+                    onPressed: _redeemSixDigitCode,
+                    child: const Text('Додати'),
+                  ),
+                ],
+              ),
+              if (_linkStatus.isNotEmpty) ...[
+                const SizedBox(height: 10),
+                Text(
+                  _linkStatus,
+                  style: const TextStyle(fontWeight: FontWeight.w600, color: Color(0xFF2F6F65)),
+                ),
+              ],
+            ],
+          ),
+        ),
+        const SizedBox(height: 12),
+        Container(
+          padding: const EdgeInsets.all(16),
+          decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(20)),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  const Text(
+                    'Підключені близькі',
+                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800),
+                  ),
+                  IconButton(
+                    tooltip: 'Оновити список',
+                    onPressed: _syncServerContacts,
+                    icon: const Icon(Icons.sync_rounded),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 6),
+              if (_contacts.isEmpty)
+                const Text(
+                  'Поки немає підключених контактів. Додайте маму, тата чи друга за 6-значним кодом.',
+                  style: TextStyle(color: Color(0xFF6B7280)),
+                )
+              else
+                ...List.generate(_contacts.length, (i) {
+                  final c = _contacts[i];
+                  return ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    leading: const CircleAvatar(child: Icon(Icons.person_rounded)),
+                    title: Text(c.name, style: const TextStyle(fontWeight: FontWeight.w700)),
+                    subtitle: Text(c.id),
+                    trailing: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        IconButton(
+                          tooltip: 'Перейменувати',
+                          onPressed: () => _renameContact(i),
+                          icon: const Icon(Icons.edit_outlined),
+                        ),
+                        IconButton(
+                          tooltip: 'Видалити',
+                          onPressed: () async {
+                            setState(() => _contacts.removeAt(i));
+                            await _saveContacts();
+                          },
+                          icon: const Icon(Icons.delete_outline),
+                        ),
+                      ],
+                    ),
+                  );
+                }),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildRestoreProfileSection() {
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(20)),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text(
+            'Відновити усе на новому телефоні',
+            style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800),
+          ),
+          const SizedBox(height: 6),
+          const Text(
+            'Без акаунтів і паролів: отримайте резервний код на поточному пристрої та введіть його на новому, щоб перенести контакти і профіль.',
+            style: TextStyle(fontSize: 13, color: Color(0xFF5C6B66)),
+          ),
+          const SizedBox(height: 12),
+          FilledButton.tonalIcon(
+            onPressed: _createBackupCode,
+            icon: const Icon(Icons.vpn_key_outlined),
+            label: Text(_backupCode == null ? 'Отримати код відновлення' : 'Оновити резервний код'),
+          ),
+          if (_backupCode != null) ...[
+            const SizedBox(height: 10),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: const Color(0xFFF0F4F2),
+                borderRadius: BorderRadius.circular(14),
+              ),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Expanded(
+                    child: SelectableText(
+                      _backupCode!,
+                      style: const TextStyle(
+                        fontSize: 18,
+                        fontWeight: FontWeight.w900,
+                        letterSpacing: 1.5,
+                        color: Color(0xFF1F3A34),
+                      ),
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: 'Скопіювати код',
+                    onPressed: () {
+                      Clipboard.setData(ClipboardData(text: _backupCode!));
+                      _showSnack('Код відновлення скопійовано');
+                    },
+                    icon: const Icon(Icons.copy_rounded),
+                  ),
+                ],
+              ),
+            ),
+          ],
+          const SizedBox(height: 14),
+          Row(
+            children: [
+              Expanded(
+                child: TextField(
+                  controller: _restoreCodeController,
+                  textCapitalization: TextCapitalization.characters,
+                  decoration: const InputDecoration(
+                    labelText: 'Ввести код відновлення',
+                    hintText: 'CALM-123456-ABC',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              FilledButton(
+                onPressed: _restoreFromBackupCode,
+                child: const Text('Відновити'),
+              ),
+            ],
+          ),
+          if (_backupStatus.isNotEmpty) ...[
+            const SizedBox(height: 10),
+            Text(
+              _backupStatus,
+              style: const TextStyle(fontWeight: FontWeight.w600, color: Color(0xFF2F6F65)),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildProAndPrivacySection() {
+    return Column(
+      children: [
+        Container(
+          padding: const EdgeInsets.all(16),
+          decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(20)),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  const Text(
+                    'Статус ПРО-версії',
+                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800),
+                  ),
+                  Icon(
+                    _isProActive ? Icons.verified_rounded : Icons.lock_outline_rounded,
+                    color: _isProActive ? const Color(0xFF047857) : const Color(0xFF6B7280),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 6),
+              Text(
+                _isProActive
+                    ? 'У вас активна ПРО-версія: доступні розширені налаштування приватності та додаткові можливості.'
+                    : 'Зараз використовується базовий план. Тут відображатиметься ваш статус ПРО-доступу.',
+                style: const TextStyle(fontSize: 13, color: Color(0xFF5C6B66)),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 12),
+        Container(
+          padding: const EdgeInsets.all(16),
+          decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(20)),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                'Додаткові функції (каркас)',
+                style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800),
+              ),
+              const SizedBox(height: 8),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                secondary: const Icon(Icons.visibility_off_outlined),
+                title: const Text(
+                  'Дизайн для конспірації',
+                  style: TextStyle(fontWeight: FontWeight.w700),
+                ),
+                subtitle: const Text(
+                  'Маскує заголовок додатка під нейтральний «Щоденник звичок» (далі додамо зміну тем і підписів).',
+                  style: TextStyle(fontSize: 12),
+                ),
+                value: _disguiseDesignEnabled,
+                onChanged: _toggleDisguiseDesign,
+              ),
+              const Divider(height: 16),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                secondary: const Icon(Icons.location_on_outlined),
+                title: const Text(
+                  'Геолокація при тривозі',
+                  style: TextStyle(fontWeight: FontWeight.w700),
+                ),
+                subtitle: const Text(
+                  'Дозволити передачу координат у сигналі SOS або при затримці з прогулянки (каркас під підключення GPS).',
+                  style: TextStyle(fontSize: 12),
+                ),
+                value: _geolocationEnabled,
+                onChanged: _toggleGeolocation,
+              ),
+            ],
+          ),
+        ),
       ],
     );
   }
