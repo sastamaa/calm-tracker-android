@@ -1,7 +1,8 @@
-name: calm_tracker_android
-description: Calm Tracker Android app with notifications, editable statuses, and full-screen SOS.
+name: calm_tracker
+description: "Calm Tracker — особиста безпека, статуси, таймер прогулянки та звички."
 publish_to: "none"
-version: 1.1.0+2
+
+version: 1.0.0+1
 
 environment:
   sdk: ">=3.3.0 <4.0.0"
@@ -12,11 +13,13 @@ dependencies:
   http: ^1.2.2
   shared_preferences: ^2.3.3
   flutter_local_notifications: ^18.0.1
+  firebase_core: ^3.10.0
+  firebase_messaging: ^15.2.0
 
 dev_dependencies:
   flutter_test:
     sdk: flutter
-  flutter_lints: ^4.0.0
+  flutter_lints: ^5.0.0
 
 flutter:
   uses-material-design: true
