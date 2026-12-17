@@ -27,21 +27,101 @@ jobs:
       - name: Scaffold Android v2 project files
         run: |
           mkdir -p /tmp/custom_android
-          cp -r android/app/src/main/AndroidManifest.xml /tmp/custom_android/AndroidManifest.xml
+          if [ -f "android/app/src/main/AndroidManifest.xml" ]; then
+            cp android/app/src/main/AndroidManifest.xml /tmp/custom_android/AndroidManifest.xml
+          fi
+          if [ -f "android/app/google-services.json" ]; then
+            cp android/app/google-services.json /tmp/custom_android/google-services.json
+          fi
+
           rm -rf android
           flutter create . --platforms=android --org com.sashastamarga.calmtracker --project-name calm_tracker_android
-          cp /tmp/custom_android/AndroidManifest.xml android/app/src/main/AndroidManifest.xml
+
+          if [ -f "/tmp/custom_android/AndroidManifest.xml" ]; then
+            cp /tmp/custom_android/AndroidManifest.xml android/app/src/main/AndroidManifest.xml
+          fi
+          if [ -f "/tmp/custom_android/google-services.json" ]; then
+            cp /tmp/custom_android/google-services.json android/app/google-services.json
+          fi
 
       - name: Install dependencies
         run: flutter pub get
 
-      - name: Enable core library desugaring for Android
+      - name: Configure Firebase Google Services & Core Library Desugaring
         shell: bash
         run: |
           python3 - <<'EOF'
           from pathlib import Path
           import re
 
+          has_google_services = Path("android/app/google-services.json").exists()
+          print(f"google-services.json present: {has_google_services}")
+
+          if has_google_services:
+              # 1. settings.gradle / settings.gradle.kts
+              for rel in ["android/settings.gradle.kts", "android/settings.gradle"]:
+                  p = Path(rel)
+                  if not p.exists():
+                      continue
+                  text = p.read_text(encoding="utf-8")
+                  orig = text
+                  if "com.google.gms.google-services" not in text:
+                      line = (
+                          '    id("com.google.gms.google-services") version "4.4.2" apply false'
+                          if p.name.endswith(".kts")
+                          else '    id "com.google.gms.google-services" version "4.4.2" apply false'
+                      )
+                      if "plugins {" in text:
+                          text = text.replace("plugins {", f"plugins {{\n{line}", 1)
+                      else:
+                          text = (
+                              "pluginManagement {\n"
+                              "    repositories {\n"
+                              "        google()\n"
+                              "        gradlePluginPortal()\n"
+                              "        mavenCentral()\n"
+                              "    }\n"
+                              "}\n"
+                              f"plugins {{\n{line}\n}}\n"
+                              + text
+                          )
+                  if text != orig:
+                      p.write_text(text, encoding="utf-8")
+                      print(f"Updated {rel}")
+
+              # 2. android/app/build.gradle / build.gradle.kts plugin
+              for rel in ["android/app/build.gradle.kts", "android/app/build.gradle"]:
+                  p = Path(rel)
+                  if not p.exists():
+                      continue
+                  text = p.read_text(encoding="utf-8")
+                  orig = text
+                  if "com.google.gms.google-services" not in text:
+                      if p.name.endswith(".kts"):
+                          if re.search(r"plugins\s*\{", text):
+                              text = re.sub(
+                                  r"(plugins\s*\{)",
+                                  r'\1\n    id("com.google.gms.google-services")',
+                                  text,
+                                  count=1,
+                              )
+                          else:
+                              text = 'plugins {\n    id("com.google.gms.google-services")\n}\n' + text
+                      else:
+                          if re.search(r"plugins\s*\{", text):
+                              text = re.sub(
+                                  r"(plugins\s*\{)",
+                                  r'\1\n    id "com.google.gms.google-services"',
+                                  text,
+                                  count=1,
+                              )
+                          else:
+                              text = text + '\napply plugin: "com.google.gms.google-services"\n'
+                  if text != orig:
+                      p.write_text(text, encoding="utf-8")
+                      print(f"Updated {rel} with google-services plugin")
+
+          # 3. Core library desugaring (потрібно для flutter_local_notifications)
           for rel in ["android/app/build.gradle.kts", "android/app/build.gradle"]:
               p = Path(rel)
               if not p.exists():
@@ -94,11 +174,9 @@ jobs:
 
               if text != orig:
                   p.write_text(text, encoding="utf-8")
-                  print(f"Updated {rel}")
-              else:
-                  print(f"Checked {rel} (no changes needed)")
+                  print(f"Updated {rel} with desugaring")
           EOF
-        
+
       - name: Build release APK
         run: flutter build apk --release
 
